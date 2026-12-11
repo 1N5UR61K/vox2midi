@@ -5,6 +5,7 @@
 #include <atomic>
 #include <vector>
 #include "DrumModel.h"
+#include "Biquad.h"
 
 namespace v2m
 {
@@ -36,11 +37,17 @@ public:
         fftSize = 1 << fftOrder;
         hop = fftSize / 4;
         fft = std::make_unique<juce::dsp::FFT> (fftOrder);
-        classifyFft = std::make_unique<juce::dsp::FFT> (fftOrder + 1); // zero-padded x2
+        classifyFft = std::make_unique<juce::dsp::FFT> (fftOrder + 1); // zero-padded
+        classifyLen = fftSize * 3 / 2;  // ~16 ms @ 48k: the attack plus the start of the body
 
         window.resize ((size_t) fftSize);
         for (int i = 0; i < fftSize; ++i)
             window[(size_t) i] = 0.5f - 0.5f * std::cos (2.0f * juce::MathConstants<float>::pi * (float) i / (float) (fftSize - 1));
+
+        classifyWindow.resize ((size_t) classifyLen);
+        for (int i = 0; i < classifyLen; ++i)
+            classifyWindow[(size_t) i] = 0.5f - 0.5f * std::cos (2.0f * juce::MathConstants<float>::pi * (float) i / (float) (classifyLen - 1));
+        snap.assign ((size_t) classifyLen, 0.0f);
 
         ringSize = juce::nextPowerOfTwo (fftSize * 8);
         ringMask = ringSize - 1;
@@ -88,7 +95,7 @@ public:
             ++writePos;
             ++samplesSinceHit;
 
-            if (pending && writePos - pendingStart >= fftSize)
+            if (pending && writePos - pendingStart >= classifyLen)
             {
                 pending = false;
                 fireHit (out, i, s);
@@ -134,7 +141,7 @@ public:
 
         DrumFeature f {};
         for (int k = 0; k < 8; ++k)
-            f[(size_t) k] = std::log10 (band[(size_t) k] / total + 1.0e-4f) / 4.0f; // ~[-1, 0]
+            f[(size_t) k] = std::log10 (band[(size_t) k] / total + 1.0e-3f) / 3.0f; // ~[-1, 0]
 
         centroidHz = weighted / total;
         f[8] = juce::jlimit (-1.5f, 1.5f, std::log2 (std::max (centroidHz, 20.0f) / 1000.0f) / 3.0f);
@@ -145,6 +152,36 @@ public:
         lowRatio  = (band[0] + band[1]) / total;
         highRatio = (band[6] + band[7]) / total;
         return f;
+    }
+
+    // Features over time, from the raw samples of the hit: how noisy it is
+    // (zero crossings), how much low end the attack and the body each have,
+    // and how fast it decays. A beatbox kick and snare often start with the
+    // same mouth click; these tell them apart by what comes right after.
+    static void addTimeFeatures (const float* x, int len, double sampleRate, DrumFeature& f)
+    {
+        Biquad lp1, lp2;
+        lp1.setLowpass (sampleRate, 200.0, 0.7071);
+        lp2.setLowpass (sampleRate, 200.0, 0.7071);
+
+        std::array<float, 2> energy {}, low {};
+        int crossings = 0;
+        for (int i = 0; i < len; ++i)
+        {
+            const float v = x[i];
+            const float l = lp2.process (lp1.process (v));
+            const size_t half = (size_t) (i * 2 >= len ? 1 : 0);
+            energy[half] += v * v;
+            low[half] += l * l;
+            if (i > 0 && ((v >= 0.0f) != (x[i - 1] >= 0.0f)))
+                ++crossings;
+        }
+
+        const float zcHz = (float) crossings * (float) sampleRate / (2.0f * (float) len);
+        f[10] = juce::jlimit (-1.5f, 1.5f, std::log2 (std::max (zcHz, 50.0f) / 1000.0f) / 3.0f);
+        f[11] = std::log10 (low[0] / (energy[0] + 1.0e-12f) + 1.0e-3f) / 3.0f;
+        f[12] = std::log10 (low[1] / (energy[1] + 1.0e-12f) + 1.0e-3f) / 3.0f;
+        f[13] = juce::jlimit (-1.5f, 1.5f, std::log10 ((energy[1] + 1.0e-9f) / (energy[0] + 1.0e-9f)) / 2.0f);
     }
 
     static int heuristicSlot (float lowRatio, float highRatio, float centroidHz)
@@ -197,7 +234,10 @@ private:
         const bool rising = flux > prevOdf;
         prevOdf = flux;
 
-        const auto retrigger = (juce::int64) (s.retriggerMs * 0.001 * sr);
+        // While training, ignore quick double triggers (a mouth click followed
+        // by its tail) so they don't end up as examples.
+        const double gapMs = s.trainSlot >= 0 ? std::max (150.0, (double) s.retriggerMs) : (double) s.retriggerMs;
+        const auto retrigger = (juce::int64) (gapMs * 0.001 * sr);
 
         if (! pending && rising && flux > threshold && lvl > s.gateDb && samplesSinceHit >= retrigger)
         {
@@ -209,20 +249,22 @@ private:
 
     void fireHit (juce::MidiBuffer& out, int samplePos, const BeatSettings& s)
     {
-        // Snapshot the first ~fftSize samples of the hit, zero-padded x2.
+        // Snapshot the first classifyLen samples of the hit, zero-padded.
         float peak = 0.0f;
         std::fill (classifyBuf.begin(), classifyBuf.end(), 0.0f);
-        for (int k = 0; k < fftSize; ++k)
+        for (int k = 0; k < classifyLen; ++k)
         {
             const float v = ring[(size_t) ((pendingStart + k) & ringMask)];
+            snap[(size_t) k] = v;
             peak = std::max (peak, std::abs (v));
-            classifyBuf[(size_t) k] = v * window[(size_t) k];
+            classifyBuf[(size_t) k] = v * classifyWindow[(size_t) k];
         }
         classifyFft->performFrequencyOnlyForwardTransform (classifyBuf.data(), true);
 
         const int padded = fftSize * 2;
         float lowR = 0, highR = 0, centroid = 0;
-        const auto feature = computeFeatures (classifyBuf.data(), padded / 2 + 1, sr / padded, lowR, highR, centroid);
+        auto feature = computeFeatures (classifyBuf.data(), padded / 2 + 1, sr / padded, lowR, highR, centroid);
+        addTimeFeatures (snap.data(), classifyLen, sr, feature);
 
         int slot = -1;
         if (s.trainSlot >= 0 && s.trainSlot < kNumDrumSlots)
@@ -293,9 +335,9 @@ private:
     double sr = 44100.0;
     DrumModel* model = nullptr;
 
-    int fftOrder = 9, fftSize = 512, hop = 128;
+    int fftOrder = 9, fftSize = 512, hop = 128, classifyLen = 768;
     std::unique_ptr<juce::dsp::FFT> fft, classifyFft;
-    std::vector<float> window, ring, fftBuf, classifyBuf, prevLog, odfHist;
+    std::vector<float> window, classifyWindow, snap, ring, fftBuf, classifyBuf, prevLog, odfHist;
     int ringSize = 4096, ringMask = 4095;
     juce::int64 writePos = 0, pendingStart = 0, samplesSinceHit = 0, totalSamples = 0;
     int hopCount = 0, histLen = 32, histPos = 0;

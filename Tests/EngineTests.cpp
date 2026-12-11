@@ -114,6 +114,8 @@ std::vector<int> classifyPattern (double sr, DrumModel* model, const juce::Strin
             case 'K': addKick  (audio, sr, t, g * 1.6f, rng, var); break;
             case 'S': addSnare (audio, sr, t, g, rng, var); break;
             case 'H': addHat   (audio, sr, t, g * 0.8f, rng, var); break;
+            case 'k': addVocalKick  (audio, sr, t, g * 1.3f, rng, var * (rng.nextFloat() * 2 - 1)); break;
+            case 's': addVocalSnare (audio, sr, t, g * 1.3f, rng, var * (rng.nextFloat() * 2 - 1)); break;
             default: break;
         }
     }
@@ -198,6 +200,56 @@ void testTraining (double sr)
     check (copy.count == model.data.count, "model XML round-trip");
 }
 
+// Beatbox kick vs snare that share the same mouth click. Optionally one
+// kick-like hit sneaks into the snare training (a stray double trigger or a
+// wrong sound), which must not make kicks come out as snares.
+void testVocalKickSnare (double sr, bool strayExample)
+{
+    std::cout << "Beatbox kick vs snare @ " << sr << " Hz" << (strayExample ? " (one stray example in snare training)" : "") << "\n";
+    DrumModel model;
+
+    auto train = [&] (int slot, const juce::String& sounds, int seed)
+    {
+        juce::Random rng (seed);
+        std::vector<float> audio ((size_t) (sr * (0.3 * sounds.length() + 0.5)), 0.0f);
+        for (int i = 0; i < sounds.length(); ++i)
+        {
+            const float var = (rng.nextFloat() - 0.5f) * 0.6f;
+            const float g = 0.3f + 0.15f * rng.nextFloat();
+            if (sounds[i] == 'k') addVocalKick  (audio, sr, 0.1 + 0.3 * i, g, rng, var);
+            if (sounds[i] == 's') addVocalSnare (audio, sr, 0.1 + 0.3 * i, g, rng, var);
+        }
+        addNoiseFloor (audio, 0.002f, rng);
+        BeatEngine engine;
+        engine.prepare (sr, &model);
+        BeatSettings s;
+        s.trainSlot = slot;
+        run (engine, audio, sr, s);
+    };
+    train (0, "kkkkkkkk", 200);
+    train (1, strayExample ? "sssksss" : "sssssss", 201);
+
+    const juce::String pattern = "kskkskskkssksksk";
+    int correct = 0, kickAsSnare = 0, count = 0;
+    juce::String got;
+    for (int seed : { 11, 12, 13 })
+    {
+        auto slots = classifyPattern (sr, &model, pattern, 0.6f, seed, count);
+        for (int i = 0; i < std::min (count, pattern.length()); ++i)
+        {
+            const int want = pattern[i] == 'k' ? 0 : 1;
+            correct += slots[(size_t) i] == want ? 1 : 0;
+            kickAsSnare += (want == 0 && slots[(size_t) i] == 1) ? 1 : 0;
+            got << "KSHP"[slots[(size_t) i]];
+        }
+        got << " ";
+    }
+    const int total = pattern.length() * 3;
+    check (correct >= total - 1 && kickAsSnare == 0,
+           "kick/snare " + juce::String (correct) + "/" + juce::String (total) + ", kicks heard as snare: "
+           + juce::String (kickAsSnare) + "  got " + got);
+}
+
 void testSilence (double sr)
 {
     std::cout << "Silence / noise floor\n";
@@ -226,6 +278,11 @@ int main()
     }
     testSlide (48000.0);
     testTraining (48000.0);
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        testVocalKickSnare (sr, false);
+        testVocalKickSnare (sr, true);
+    }
     testSilence (48000.0);
 
     std::cout << (failures == 0 ? "\nALL TESTS PASSED\n" : "\nFAILURES: ") << (failures == 0 ? "" : juce::String (failures).toStdString()) << "\n";

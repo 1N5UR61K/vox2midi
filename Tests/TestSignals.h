@@ -69,6 +69,54 @@ inline void addHat (std::vector<float>& out, double sr, double start, float gain
     }
 }
 
+// Beatbox-style kick and snare that share the same plosive mouth click, so the
+// first few ms look alike: the kick's low body and the snare's noisy tail
+// only show up after the attack. This is what real vocal drums look like.
+inline void addPlosive (std::vector<float>& out, int s0, double sr, float gain, juce::Random& rng)
+{
+    juce::dsp::IIR::Filter<float> bp;
+    bp.coefficients = juce::dsp::IIR::Coefficients<float>::makeBandPass (sr, 1500.0, 0.5);
+    for (int i = 0; i < (int) (0.006 * sr) && s0 + i < (int) out.size(); ++i)
+    {
+        const double t = i / sr;
+        out[(size_t) (s0 + i)] += (float) (gain * 1.6 * bp.processSample (rng.nextFloat() * 2 - 1) * std::exp (-t * 400.0));
+    }
+}
+
+inline void addVocalKick (std::vector<float>& out, double sr, double start, float gain, juce::Random& rng, float var = 0.0f)
+{
+    const int s0 = (int) (start * sr);
+    addPlosive (out, s0, sr, gain, rng);
+    juce::dsp::IIR::Filter<float> lp;
+    lp.coefficients = juce::dsp::IIR::Coefficients<float>::makeLowPass (sr, 300.0, 0.7);
+    double phase = 0.0;
+    for (int i = 0; i < (int) (0.15 * sr) && s0 + i < (int) out.size(); ++i)
+    {
+        const double t = i / sr;
+        const double rise = std::min (1.0, t / 0.008);
+        phase += 2.0 * juce::MathConstants<double>::pi * (85.0 + 15 * var) / sr;
+        const double body = std::sin (phase) + 0.6 * lp.processSample (rng.nextFloat() * 2 - 1);
+        out[(size_t) (s0 + i)] += (float) (gain * 0.9 * rise * body * std::exp (-t * 22.0));
+    }
+}
+
+inline void addVocalSnare (std::vector<float>& out, double sr, double start, float gain, juce::Random& rng, float var = 0.0f)
+{
+    const int s0 = (int) (start * sr);
+    addPlosive (out, s0, sr, gain, rng);
+    juce::dsp::IIR::Filter<float> bp;
+    bp.coefficients = juce::dsp::IIR::Coefficients<float>::makeBandPass (sr, 2600.0 + 500 * var, 0.7);
+    double phase = 0.0;
+    for (int i = 0; i < (int) (0.18 * sr) && s0 + i < (int) out.size(); ++i)
+    {
+        const double t = i / sr;
+        const double rise = std::min (1.0, t / 0.006);
+        phase += 2.0 * juce::MathConstants<double>::pi * (160.0 + 20 * var) / sr;
+        const double v = 1.6 * bp.processSample (rng.nextFloat() * 2 - 1) + 0.3 * std::sin (phase) * std::exp (-t * 40.0);
+        out[(size_t) (s0 + i)] += (float) (gain * 0.7 * rise * v * std::exp (-t * 14.0));
+    }
+}
+
 inline void addNoiseFloor (std::vector<float>& out, float gain, juce::Random& rng)
 {
     for (auto& v : out) v += gain * (rng.nextFloat() * 2 - 1);

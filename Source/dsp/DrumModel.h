@@ -9,7 +9,9 @@ namespace v2m
 {
 
 constexpr int kNumDrumSlots   = 4;   // Kick, Snare, Hi-Hat, Perc
-constexpr int kFeatureDim     = 10;  // 8 band ratios + centroid + flatness
+// 8 band ratios + centroid + flatness + zero-crossing rate
+// + low-end share of the attack and of the body + decay
+constexpr int kFeatureDim     = 14;
 constexpr int kMaxExamples    = 32;  // per slot
 
 using DrumFeature = std::array<float, kFeatureDim>;
@@ -46,29 +48,83 @@ struct DrumModelData
         return n;
     }
 
-    // Nearest-neighbour over the trained slots. Returns -1 when fewer than two
-    // slots are trained (then the built-in heuristic is used instead).
+    // How much each feature varies within a slot, pooled over the slots.
+    // Distances are measured in these units, so features that stay steady for
+    // each of the user's sounds count most and noisy ones count least.
+    DrumFeature featureScale() const
+    {
+        DrumFeature sumSq {};
+        int dof = 0;
+        for (int s = 0; s < kNumDrumSlots; ++s)
+        {
+            const int n = count[(size_t) s];
+            if (n < 2)
+                continue;
+            DrumFeature mean {};
+            for (int e = 0; e < n; ++e)
+                for (int k = 0; k < kFeatureDim; ++k)
+                    mean[(size_t) k] += examples[(size_t) s][(size_t) e][(size_t) k] / (float) n;
+            for (int e = 0; e < n; ++e)
+                for (int k = 0; k < kFeatureDim; ++k)
+                {
+                    const float d = examples[(size_t) s][(size_t) e][(size_t) k] - mean[(size_t) k];
+                    sumSq[(size_t) k] += d * d;
+                }
+            dof += n - 1;
+        }
+
+        DrumFeature scale {};
+        for (int k = 0; k < kFeatureDim; ++k)
+        {
+            const float var = dof > 0 ? sumSq[(size_t) k] / (float) dof : 0.04f;
+            scale[(size_t) k] = std::sqrt (var + 0.05f * 0.05f);
+        }
+        return scale;
+    }
+
+    // Compares the hit with each trained slot using the average distance to
+    // that slot's 3 closest examples, so a single stray training example
+    // (a double trigger, a wrong sound) can't pull hits into its slot.
+    // Returns -1 when fewer than two slots are trained (then the built-in
+    // heuristic is used instead).
     int classify (const DrumFeature& f) const
     {
         if (numTrainedSlots() < 2)
             return -1;
 
+        const auto scale = featureScale();
         int bestSlot = -1;
         float best = std::numeric_limits<float>::max();
 
         for (int s = 0; s < kNumDrumSlots; ++s)
         {
-            for (int e = 0; e < count[(size_t) s]; ++e)
+            const int n = count[(size_t) s];
+            if (n == 0)
+                continue;
+
+            constexpr int kNeighbours = 3;
+            std::array<float, kNeighbours> nearest;
+            nearest.fill (std::numeric_limits<float>::max());
+
+            for (int e = 0; e < n; ++e)
             {
                 const auto& ex = examples[(size_t) s][(size_t) e];
                 float d = 0.0f;
                 for (int k = 0; k < kFeatureDim; ++k)
                 {
-                    const float diff = ex[(size_t) k] - f[(size_t) k];
+                    const float diff = (ex[(size_t) k] - f[(size_t) k]) / scale[(size_t) k];
                     d += diff * diff;
                 }
-                if (d < best) { best = d; bestSlot = s; }
+                for (int j = 0; j < kNeighbours; ++j)
+                    if (d < nearest[(size_t) j]) std::swap (d, nearest[(size_t) j]);
             }
+
+            const int k = std::min (n, kNeighbours);
+            float avg = 0.0f;
+            for (int j = 0; j < k; ++j)
+                avg += std::sqrt (nearest[(size_t) j]) / (float) k;
+
+            if (avg < best) { best = avg; bestSlot = s; }
         }
         return bestSlot;
     }
