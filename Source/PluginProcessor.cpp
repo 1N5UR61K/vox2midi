@@ -66,6 +66,14 @@ Vox2MidiProcessor::Vox2MidiProcessor()
     // synth on this machine can listen without extra routing software.
     if (juce::PluginHostType::getPluginLoadedAs() == wrapperType_Standalone)
         virtualOut = juce::MidiOutput::createNewDevice ("Vox2Midi Out");
+   #elif JUCE_WINDOWS
+    // Windows: same port, via the virtualMIDI driver that comes with loopMIDI (if installed).
+    if (juce::PluginHostType::getPluginLoadedAs() == wrapperType_Standalone)
+    {
+        winVirtualOut = std::make_unique<WinVirtualMidiPort> ("Vox2Midi Out");
+        if (! winVirtualOut->isOpen())
+            winVirtualOut.reset();
+    }
    #endif
 
     startTimerHz (20);
@@ -153,10 +161,22 @@ void Vox2MidiProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     midi.clear();
 
+    std::optional<double> hostPpq;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
+        {
             if (auto bpm = pos->getBpm())
                 hostBpm.store (*bpm);
+            if (pos->getIsPlaying())
+                if (auto ppq = pos->getPpqPosition())
+                    hostPpq = *ppq;
+        }
+
+    // Beat clock for the sequencer view: follow the DAW while it plays, else free-run.
+    const double beatsPerSample = hostBpm.load() / 60.0 / currentSampleRate;
+    const double blockStartBeat = hostPpq.has_value() ? *hostPpq : freeRunningBeats;
+    freeRunningBeats = blockStartBeat + numSamples * beatsPerSample;
+    beatClock.store (freeRunningBeats);
 
     const int mode = (int) getMode();
     if (mode != lastMode)
@@ -192,7 +212,10 @@ void Vox2MidiProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         if (mode == (int) Mode::Melody)
             melody.process (m, n, chunk, melodySettings);
         else
+        {
             beat.process (m, n, chunk, beatSettings);
+            pushBeatHits (chunk, beatSettings, blockStartBeat + start * beatsPerSample, beatsPerSample);
+        }
 
         midi.addEvents (chunk, 0, n, start);
         start += n;
@@ -223,6 +246,44 @@ void Vox2MidiProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     if (virtualOut != nullptr && ! midi.isEmpty())
         virtualOut->sendBlockOfMessagesNow (midi);
+    if (winVirtualOut != nullptr && ! midi.isEmpty())
+        winVirtualOut->send (midi);
+}
+
+// ---------------------------------------------------------------------------
+// Beat hits for the sequencer view
+// ---------------------------------------------------------------------------
+void Vox2MidiProcessor::pushBeatHits (const juce::MidiBuffer& chunk, const BeatSettings& s,
+                                      double chunkStartBeat, double beatsPerSample)
+{
+    for (const auto meta : chunk)
+    {
+        const auto msg = meta.getMessage();
+        if (! msg.isNoteOn())
+            continue;
+
+        int slot = -1;
+        for (int i = 0; i < kNumDrumSlots && slot < 0; ++i)
+            if (s.notes[(size_t) i] == msg.getNoteNumber())
+                slot = i;
+        if (slot < 0)
+            continue;
+
+        const auto scope = hitFifo.write (1);
+        if (scope.blockSize1 + scope.blockSize2 == 0)
+            return; // editor closed or not keeping up: drop
+        hitBuffer[(size_t) (scope.blockSize1 > 0 ? scope.startIndex1 : scope.startIndex2)]
+            = { slot, msg.getFloatVelocity(), chunkStartBeat + meta.samplePosition * beatsPerSample };
+    }
+}
+
+int Vox2MidiProcessor::popBeatHits (BeatHit* dest, int maxHits)
+{
+    const auto scope = hitFifo.read (std::min (maxHits, hitFifo.getNumReady()));
+    int n = 0;
+    for (int i = 0; i < scope.blockSize1; ++i) dest[n++] = hitBuffer[(size_t) (scope.startIndex1 + i)];
+    for (int i = 0; i < scope.blockSize2; ++i) dest[n++] = hitBuffer[(size_t) (scope.startIndex2 + i)];
+    return n;
 }
 
 // ---------------------------------------------------------------------------

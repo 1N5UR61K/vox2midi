@@ -1,5 +1,6 @@
 build*/
 JUCE/
+asiosdk*/
 .DS_Store
 *.user
 .vs/

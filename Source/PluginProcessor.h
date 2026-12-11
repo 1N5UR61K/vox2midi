@@ -4,6 +4,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include "dsp/MelodyEngine.h"
 #include "dsp/BeatEngine.h"
+#include "WinVirtualMidi.h"
 
 namespace v2m
 {
@@ -85,13 +86,20 @@ public:
     std::atomic<int> trainSlot { -1 };
     double getHostBpm() const { return hostBpm.load(); }
 
+    // Beat hits for the editor's sequencer view (audio thread -> FIFO -> message thread).
+    // Positions are in quarter-note beats: the DAW's song position while it plays,
+    // otherwise a free-running clock at the current tempo.
+    struct BeatHit { int slot; float velocity; double beat; };
+    int popBeatHits (BeatHit* dest, int maxHits);
+    double getBeatClock() const { return beatClock.load(); }
+
     // Live recording of the generated MIDI (drag it out when done).
     void startRecording();
     juce::File stopRecording(); // returns the written .mid (or an invalid File if empty)
     bool isRecording() const { return recording.load(); }
     double getRecordingSeconds() const;
 
-    bool hasVirtualMidiOut() const { return virtualOut != nullptr; }
+    bool hasVirtualMidiOut() const { return virtualOut != nullptr || winVirtualOut != nullptr; }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
@@ -108,6 +116,12 @@ private:
     int lastMode = -1;
     std::atomic<double> hostBpm { 120.0 };
 
+    void pushBeatHits (const juce::MidiBuffer& chunk, const BeatSettings&, double chunkStartBeat, double beatsPerSample);
+    juce::AbstractFifo hitFifo { 512 };
+    std::array<BeatHit, 512> hitBuffer {};
+    std::atomic<double> beatClock { 0.0 };
+    double freeRunningBeats = 0.0;
+
     // Recording: audio thread -> FIFO -> message thread
     struct RecEvent { juce::int64 time; juce::uint8 bytes[3]; int size; };
     juce::AbstractFifo recFifo { 4096 };
@@ -118,6 +132,7 @@ private:
     std::array<std::array<bool, 128>, 16> recHeld {};
 
     std::unique_ptr<juce::MidiOutput> virtualOut;
+    std::unique_ptr<WinVirtualMidiPort> winVirtualOut;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Vox2MidiProcessor)
 };

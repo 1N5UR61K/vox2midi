@@ -185,6 +185,8 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
         pads.push_back (std::move (pad));
     }
 
+    addChildComponent (sequencer);
+
     for (auto* k : { &bGate, &bSens, &bRetrigger, &bLength, &velocityKnobBeat })
         addChildComponent (k);
 
@@ -240,11 +242,20 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
         addAndMakeVisible (c);
 
     if (proc.hasVirtualMidiOut())
-        setStatus ("MIDI is also sent to the virtual port \"Vox2Midi Out\"");
+        setStatus ("MIDI also goes to \"Vox2Midi Out\": pick it as the MIDI input in other apps");
+   #if JUCE_WINDOWS
+    else if (juce::PluginHostType::getPluginLoadedAs() == juce::AudioProcessor::wrapperType_Standalone)
+        setStatus ("To send MIDI to other apps, install loopMIDI (free) and restart Vox2Midi");
+   #endif
     else
         setStatus ("Ready");
 
-    setSize (920, 620);
+    // Resizable from the default size upwards. The corner handle covers hosts
+    // that can't resize plugin windows themselves; the size is saved in the state.
+    setResizable (true, true);
+    setResizeLimits (kMinWidth, kMinHeight, kMaxWidth, kMaxHeight);
+    setSize (juce::jlimit (kMinWidth, kMaxWidth, (int) proc.apvts.state.getProperty (kWidthProp, kMinWidth)),
+             juce::jlimit (kMinHeight, kMaxHeight, (int) proc.apvts.state.getProperty (kHeightProp, kMinHeight)));
     updateMode();
     startTimerHz (30);
 }
@@ -282,6 +293,8 @@ void Vox2MidiEditor::updateMode()
         c->setVisible (isMelody);
 
     for (auto& pad : pads) pad->setVisible (! isMelody);
+    sequencer.setVisible (! isMelody);
+    sequencer.setAccent (accent);
     for (juce::Component* c : { (juce::Component*) &bGate, (juce::Component*) &bSens, (juce::Component*) &bRetrigger,
                                 (juce::Component*) &bLength, (juce::Component*) &clearAllButton, (juce::Component*) &beatHint,
                                 (juce::Component*) &dynVelToggleBeat, (juce::Component*) &velocityKnobBeat })
@@ -336,6 +349,17 @@ void Vox2MidiEditor::timerCallback()
             pad.setTraining (training == i);
         }
         clearAllButton.setEnabled (model.numTrainedSlots() > 0);
+    }
+
+    // Sequencer: always drain the hit FIFO so it never fills up while hidden.
+    {
+        std::array<Vox2MidiProcessor::BeatHit, 64> hits;
+        int n;
+        while ((n = proc.popBeatHits (hits.data(), (int) hits.size())) > 0)
+            for (int i = 0; i < n; ++i)
+                sequencer.addHit (hits[(size_t) i].slot, hits[(size_t) i].velocity, hits[(size_t) i].beat);
+        if (shownMode == Mode::Beat)
+            sequencer.setClock (proc.getBeatClock(), proc.getHostBpm());
     }
 
     // Recording state
@@ -470,7 +494,7 @@ void Vox2MidiEditor::paint (juce::Graphics& g)
     // Side panel and footer backgrounds
     auto body = getLocalBounds().withTrimmedTop (64).reduced (16, 0);
     auto footer = body.removeFromBottom (118).reduced (0, 10);
-    auto side = body.removeFromRight (300).withTrimmedLeft (12);
+    auto side = body.removeFromRight (sidePanelWidth()).withTrimmedLeft (12);
 
     g.setColour (theme::panel);
     g.fillRoundedRectangle (side.toFloat(), 10.0f);
@@ -482,8 +506,16 @@ void Vox2MidiEditor::paint (juce::Graphics& g)
                 side.reduced (16, 10).removeFromTop (16), juce::Justification::centredLeft);
 }
 
+int Vox2MidiEditor::sidePanelWidth() const
+{
+    return juce::jlimit (300, 400, getWidth() / 3);
+}
+
 void Vox2MidiEditor::resized()
 {
+    proc.apvts.state.setProperty (kWidthProp, getWidth(), nullptr);
+    proc.apvts.state.setProperty (kHeightProp, getHeight(), nullptr);
+
     auto r = getLocalBounds();
 
     // Header
@@ -502,7 +534,7 @@ void Vox2MidiEditor::resized()
 
     auto body = r.reduced (16, 0);
     auto footer = body.removeFromBottom (118).reduced (0, 10);
-    auto side = body.removeFromRight (300).withTrimmedLeft (12);
+    auto side = body.removeFromRight (sidePanelWidth()).withTrimmedLeft (12);
     auto main = body.withTrimmedBottom (0);
 
     // ---- Melody page
@@ -510,7 +542,8 @@ void Vox2MidiEditor::resized()
 
     auto sm = side.reduced (16, 10);
     sm.removeFromTop (22);
-    const int knobH = 92;
+    // Melody column = 3 knob rows + 64 px of combos/gaps; keep ~56 px spare, grow knobs with the window.
+    const int knobH = juce::jlimit (92, 140, (sm.getHeight() - 120) / 3);
     auto row = [&] (std::initializer_list<juce::Component*> comps)
     {
         auto line = sm.removeFromTop (knobH);
@@ -550,6 +583,8 @@ void Vox2MidiEditor::resized()
 
     auto padArea = main;
     const int gap = 10;
+    sequencer.setBounds (padArea.removeFromBottom (juce::jlimit (130, 280, padArea.getHeight() * 36 / 100)));
+    padArea.removeFromBottom (gap);
     const int pw = (padArea.getWidth() - gap) / 2, ph = (padArea.getHeight() - gap) / 2;
     for (int i = 0; i < kNumDrumSlots; ++i)
         pads[(size_t) i]->setBounds (padArea.getX() + (i % 2) * (pw + gap), padArea.getY() + (i / 2) * (ph + gap), pw, ph);

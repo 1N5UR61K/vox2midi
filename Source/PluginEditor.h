@@ -5,6 +5,7 @@
 #include "ui/Theme.h"
 #include "ui/PitchView.h"
 #include "ui/DrumPad.h"
+#include "ui/BeatSequencer.h"
 
 namespace v2m
 {
@@ -63,6 +64,11 @@ private:
     void toggleRecording();
     void saveMidiAs();
     void setStatus (const juce::String&, bool error = false);
+    int sidePanelWidth() const;
+
+    static constexpr int kMinWidth = 920, kMinHeight = 620, kMaxWidth = 2400, kMaxHeight = 1600;
+    static constexpr const char* kWidthProp  = "editorWidth";
+    static constexpr const char* kHeightProp = "editorHeight";
 
     Vox2MidiProcessor& proc;
     theme::LookAndFeel lnf;
@@ -88,6 +94,7 @@ private:
 
     // Beat page
     std::vector<std::unique_ptr<DrumPad>> pads;
+    BeatSequencer sequencer;
     Knob bGate, bSens, bRetrigger, bLength;
     juce::TextButton clearAllButton { "Clear all training" };
     juce::Label beatHint;

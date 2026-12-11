@@ -49,8 +49,10 @@ target_sources(Vox2Midi PRIVATE
     Source/PluginEditor.cpp
     Source/MidiFileUtils.cpp
     Source/OfflineConverter.cpp
+    Source/WinVirtualMidi.cpp
     Source/ui/PitchView.cpp
-    Source/ui/DrumPad.cpp)
+    Source/ui/DrumPad.cpp
+    Source/ui/BeatSequencer.cpp)
 
 target_include_directories(Vox2Midi PRIVATE Source)
 
@@ -65,6 +67,28 @@ target_compile_definitions(Vox2Midi PUBLIC
 # Our own standalone app class (unmutes the input, see the file for details)
 target_sources(Vox2Midi_Standalone PRIVATE Source/StandaloneApp.cpp)
 target_include_directories(Vox2Midi_Standalone PRIVATE Source)
+
+# ASIO (Windows standalone): needs Steinberg's ASIO SDK, which can't be redistributed.
+# Unzip it to ./asiosdk, or pass -DVOX2MIDI_ASIO_SDK_DIR=<path>. Without it the app
+# still builds, with WASAPI / DirectSound only.
+if(WIN32)
+    set(VOX2MIDI_ASIO_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/asiosdk" CACHE PATH "Path to the Steinberg ASIO SDK")
+    if(EXISTS "${VOX2MIDI_ASIO_SDK_DIR}/common/iasiodrv.h")
+        message(STATUS "Vox2Midi: ASIO enabled (${VOX2MIDI_ASIO_SDK_DIR})")
+        # ASIO SDK 2.3.5+ declares ASIOInt32 as int32_t, but JUCE passes long*.
+        # Both are 32-bit on Windows, so use a copy of the headers with the old typedef.
+        set(_asio_compat "${CMAKE_BINARY_DIR}/asio_compat")
+        file(GLOB _asio_headers "${VOX2MIDI_ASIO_SDK_DIR}/common/*.h")
+        file(COPY ${_asio_headers} DESTINATION "${_asio_compat}")
+        file(READ "${_asio_compat}/asio.h" _asio_h)
+        string(REPLACE "typedef int32_t ASIOInt32;" "typedef long ASIOInt32; // Vox2Midi: JUCE expects long (same size on Windows)" _asio_h "${_asio_h}")
+        file(WRITE "${_asio_compat}/asio.h" "${_asio_h}")
+        target_compile_definitions(Vox2Midi PUBLIC JUCE_ASIO=1)
+        target_include_directories(Vox2Midi PUBLIC "${_asio_compat}")
+    else()
+        message(STATUS "Vox2Midi: ASIO SDK not found at ${VOX2MIDI_ASIO_SDK_DIR}, building without ASIO")
+    endif()
+endif()
 
 target_link_libraries(Vox2Midi
     PRIVATE
