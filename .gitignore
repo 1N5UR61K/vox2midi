@@ -1,0 +1,7 @@
+build*/
+JUCE/
+.DS_Store
+*.user
+.vs/
+.idea/
+.vscode/

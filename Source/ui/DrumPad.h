@@ -1,0 +1,40 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <functional>
+
+namespace v2m
+{
+
+// One of the four beat slots: flashes on hits, picks its MIDI note, and can be
+// put into training mode.
+class DrumPad : public juce::Component
+{
+public:
+    DrumPad (int slotIndex, juce::AudioProcessorValueTreeState& apvts);
+
+    void flash (float velocity01);
+    void tick();                         // call from the UI timer
+    void setExampleCount (int n);
+    void setTraining (bool);
+
+    std::function<void (int slot, bool start)> onTrain;
+    std::function<void (int slot)> onClear;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    int slot;
+    float glow = 0.0f;
+    int examples = 0;
+    bool training = false;
+
+    juce::RangedAudioParameter* noteParam = nullptr;
+    int shownNote = -1;
+    juce::Slider noteSlider;
+    juce::TextButton trainButton { "Train" }, clearButton { "Clear" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> noteAttachment;
+};
+
+} // namespace v2m

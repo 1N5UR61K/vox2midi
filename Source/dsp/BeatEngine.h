@@ -1,0 +1,309 @@
+#pragma once
+
+#include <juce_audio_basics/juce_audio_basics.h>
+#include <juce_dsp/juce_dsp.h>
+#include <atomic>
+#include <vector>
+#include "DrumModel.h"
+
+namespace v2m
+{
+
+struct BeatSettings
+{
+    float gateDb          = -40.0f;
+    float sensitivity     = 0.5f;   // 0..1, higher = more hits
+    float retriggerMs     = 60.0f;  // minimum gap between hits
+    float noteLengthMs    = 80.0f;
+    std::array<int, kNumDrumSlots> notes { 36, 38, 42, 39 }; // GM kick, snare, closed hat, clap
+    bool  dynamicVelocity = true;
+    int   fixedVelocity   = 100;
+    int   channel         = 10;
+    int   trainSlot       = -1;     // >= 0 while the user is training a slot
+};
+
+// Percussive audio -> drum hits. Spectral-flux onset detection, then a short
+// spectral snapshot classifies each hit. Real-time safe after prepare().
+class BeatEngine
+{
+public:
+    void prepare (double sampleRate, DrumModel* sharedModel)
+    {
+        sr = sampleRate;
+        model = sharedModel;
+
+        fftOrder = sr > 60000.0 ? 10 : 9;            // 512 @ 44.1/48k, 1024 @ 88.2/96k
+        fftSize = 1 << fftOrder;
+        hop = fftSize / 4;
+        fft = std::make_unique<juce::dsp::FFT> (fftOrder);
+        classifyFft = std::make_unique<juce::dsp::FFT> (fftOrder + 1); // zero-padded x2
+
+        window.resize ((size_t) fftSize);
+        for (int i = 0; i < fftSize; ++i)
+            window[(size_t) i] = 0.5f - 0.5f * std::cos (2.0f * juce::MathConstants<float>::pi * (float) i / (float) (fftSize - 1));
+
+        ringSize = juce::nextPowerOfTwo (fftSize * 8);
+        ringMask = ringSize - 1;
+        ring.assign ((size_t) ringSize, 0.0f);
+
+        fftBuf.assign ((size_t) fftSize * 2, 0.0f);
+        classifyBuf.assign ((size_t) fftSize * 4, 0.0f);
+        prevLog.assign ((size_t) fftSize / 2 + 1, 0.0f);
+
+        histLen = std::max (8, (int) std::lround (0.25 * sr / hop));
+        odfHist.assign ((size_t) histLen, 0.0f);
+
+        reset();
+    }
+
+    void reset()
+    {
+        std::fill (ring.begin(), ring.end(), 0.0f);
+        std::fill (prevLog.begin(), prevLog.end(), 0.0f);
+        std::fill (odfHist.begin(), odfHist.end(), 0.0f);
+        writePos = 0;
+        hopCount = 0;
+        histPos = 0;
+        prevOdf = 0.0f;
+        samplesSinceHit = 1 << 30;
+        pending = false;
+        numPendingOffs = 0;
+        totalSamples = 0;
+        levelDb.store (-100.0f);
+    }
+
+    void allNotesOff (juce::MidiBuffer& out, int samplePos)
+    {
+        for (int i = 0; i < numPendingOffs; ++i)
+            out.addEvent (juce::MidiMessage::noteOff (pendingOffs[(size_t) i].channel, pendingOffs[(size_t) i].note), samplePos);
+        numPendingOffs = 0;
+        pending = false;
+    }
+
+    void process (const float* x, int numSamples, juce::MidiBuffer& out, const BeatSettings& s)
+    {
+        for (int i = 0; i < numSamples; ++i)
+        {
+            ring[(size_t) (writePos & ringMask)] = x[i];
+            ++writePos;
+            ++samplesSinceHit;
+
+            if (pending && writePos - pendingStart >= fftSize)
+            {
+                pending = false;
+                fireHit (out, i, s);
+            }
+
+            if (++hopCount >= hop)
+            {
+                hopCount = 0;
+                analyseFrame (s);
+            }
+
+            if (numPendingOffs > 0)
+                flushNoteOffs (out, i, totalSamples + i);
+        }
+        totalSamples += numSamples;
+    }
+
+    // Monitoring for the UI
+    std::atomic<float> levelDb { -100.0f };
+    std::array<std::atomic<int>, kNumDrumSlots> hitCounter {};
+    std::atomic<int> lastSlot { -1 };
+
+    // Extracts the classification features from `len` samples. Public so the
+    // tests can reach it.
+    static DrumFeature computeFeatures (const float* mags, int numBins, double binHz,
+                                        float& lowRatio, float& highRatio, float& centroidHz)
+    {
+        static constexpr float edges[] { 0.0f, 150.0f, 300.0f, 600.0f, 1200.0f, 2400.0f, 4800.0f, 9600.0f, 1.0e9f };
+        std::array<float, 8> band {};
+        float total = 1.0e-12f, weighted = 0.0f, logSum = 0.0f;
+
+        for (int b = 1; b < numBins; ++b)
+        {
+            const float hz = (float) (b * binHz);
+            const float p = mags[b] * mags[b];
+            total += p;
+            weighted += p * hz;
+            logSum += std::log (p + 1.0e-12f);
+
+            for (int k = 0; k < 8; ++k)
+                if (hz >= edges[k] && hz < edges[k + 1]) { band[(size_t) k] += p; break; }
+        }
+
+        DrumFeature f {};
+        for (int k = 0; k < 8; ++k)
+            f[(size_t) k] = std::log10 (band[(size_t) k] / total + 1.0e-4f) / 4.0f; // ~[-1, 0]
+
+        centroidHz = weighted / total;
+        f[8] = juce::jlimit (-1.5f, 1.5f, std::log2 (std::max (centroidHz, 20.0f) / 1000.0f) / 3.0f);
+
+        const float geo = std::exp (logSum / (float) (numBins - 1));
+        f[9] = juce::jlimit (0.0f, 1.0f, geo / (total / (float) (numBins - 1)));
+
+        lowRatio  = (band[0] + band[1]) / total;
+        highRatio = (band[6] + band[7]) / total;
+        return f;
+    }
+
+    static int heuristicSlot (float lowRatio, float highRatio, float centroidHz)
+    {
+        if (lowRatio > 0.45f || centroidHz < 350.0f)    return 0; // kick
+        if (highRatio > 0.40f || centroidHz > 3500.0f)  return 2; // hi-hat
+        return 1;                                                 // snare
+    }
+
+private:
+    struct PendingOff { juce::int64 time; int note; int channel; };
+
+    void analyseFrame (const BeatSettings& s)
+    {
+        float sumSq = 0.0f;
+        for (int k = 0; k < fftSize; ++k)
+        {
+            const float v = ring[(size_t) ((writePos - fftSize + k) & ringMask)];
+            sumSq += v * v;
+            fftBuf[(size_t) k] = v * window[(size_t) k];
+        }
+        std::fill (fftBuf.begin() + fftSize, fftBuf.end(), 0.0f);
+
+        const float lvl = juce::Decibels::gainToDecibels (std::sqrt (sumSq / (float) fftSize) * 1.414f, -100.0f);
+        levelDb.store (lvl);
+
+        fft->performFrequencyOnlyForwardTransform (fftBuf.data(), true);
+
+        const int bins = fftSize / 2 + 1;
+        float flux = 0.0f;
+        for (int b = 1; b < bins; ++b)
+        {
+            const float L = std::log1p (100.0f * fftBuf[(size_t) b]);
+            const float d = L - prevLog[(size_t) b];
+            if (d > 0.0f) flux += d;
+            prevLog[(size_t) b] = L;
+        }
+        flux /= (float) bins;
+
+        float mean = 0.0f;
+        for (auto v : odfHist) mean += v;
+        mean /= (float) histLen;
+
+        const float sens = juce::jlimit (0.0f, 1.0f, s.sensitivity);
+        const float threshold = mean * juce::jmap (sens, 4.0f, 1.4f) + juce::jmap (sens, 0.25f, 0.03f);
+
+        odfHist[(size_t) histPos] = flux;
+        histPos = (histPos + 1) % histLen;
+
+        const bool rising = flux > prevOdf;
+        prevOdf = flux;
+
+        const auto retrigger = (juce::int64) (s.retriggerMs * 0.001 * sr);
+
+        if (! pending && rising && flux > threshold && lvl > s.gateDb && samplesSinceHit >= retrigger)
+        {
+            pending = true;
+            pendingStart = writePos - hop - hop / 2; // just before the transient
+            samplesSinceHit = 0;
+        }
+    }
+
+    void fireHit (juce::MidiBuffer& out, int samplePos, const BeatSettings& s)
+    {
+        // Snapshot the first ~fftSize samples of the hit, zero-padded x2.
+        float peak = 0.0f;
+        std::fill (classifyBuf.begin(), classifyBuf.end(), 0.0f);
+        for (int k = 0; k < fftSize; ++k)
+        {
+            const float v = ring[(size_t) ((pendingStart + k) & ringMask)];
+            peak = std::max (peak, std::abs (v));
+            classifyBuf[(size_t) k] = v * window[(size_t) k];
+        }
+        classifyFft->performFrequencyOnlyForwardTransform (classifyBuf.data(), true);
+
+        const int padded = fftSize * 2;
+        float lowR = 0, highR = 0, centroid = 0;
+        const auto feature = computeFeatures (classifyBuf.data(), padded / 2 + 1, sr / padded, lowR, highR, centroid);
+
+        int slot = -1;
+        if (s.trainSlot >= 0 && s.trainSlot < kNumDrumSlots)
+        {
+            slot = s.trainSlot;
+            if (model != nullptr)
+            {
+                const juce::GenericScopedTryLock<juce::SpinLock> sl (model->lock);
+                if (sl.isLocked())
+                    model->data.add (slot, feature);
+            }
+        }
+        else if (model != nullptr)
+        {
+            const juce::GenericScopedTryLock<juce::SpinLock> sl (model->lock);
+            if (sl.isLocked())
+                slot = model->data.classify (feature);
+        }
+
+        if (slot < 0)
+            slot = heuristicSlot (lowR, highR, centroid);
+
+        const int note = juce::jlimit (0, 127, s.notes[(size_t) slot]);
+        const int velocity = s.dynamicVelocity
+            ? juce::jlimit (1, 127, (int) juce::jmap (juce::Decibels::gainToDecibels (peak, -100.0f), s.gateDb, -3.0f, 30.0f, 127.0f))
+            : juce::jlimit (1, 127, s.fixedVelocity);
+
+        const juce::int64 now = totalSamples + samplePos;
+
+        // If the same note is still held, end it before re-triggering.
+        for (int i = 0; i < numPendingOffs; ++i)
+        {
+            auto& p = pendingOffs[(size_t) i];
+            if (p.note == note && p.channel == s.channel)
+            {
+                out.addEvent (juce::MidiMessage::noteOff (p.channel, p.note), samplePos);
+                pendingOffs[(size_t) i] = pendingOffs[(size_t) --numPendingOffs];
+                break;
+            }
+        }
+
+        out.addEvent (juce::MidiMessage::noteOn (s.channel, note, (juce::uint8) velocity), samplePos);
+
+        if (numPendingOffs < (int) pendingOffs.size())
+            pendingOffs[(size_t) numPendingOffs++] = { now + std::max<juce::int64> (1, (juce::int64) (s.noteLengthMs * 0.001 * sr)), note, s.channel };
+        else
+            out.addEvent (juce::MidiMessage::noteOff (s.channel, note), samplePos);
+
+        lastSlot.store (slot);
+        hitCounter[(size_t) slot].fetch_add (1);
+    }
+
+    void flushNoteOffs (juce::MidiBuffer& out, int samplePos, juce::int64 now)
+    {
+        for (int i = 0; i < numPendingOffs;)
+        {
+            auto& p = pendingOffs[(size_t) i];
+            if (p.time <= now)
+            {
+                out.addEvent (juce::MidiMessage::noteOff (p.channel, p.note), samplePos);
+                pendingOffs[(size_t) i] = pendingOffs[(size_t) --numPendingOffs];
+            }
+            else
+                ++i;
+        }
+    }
+
+    double sr = 44100.0;
+    DrumModel* model = nullptr;
+
+    int fftOrder = 9, fftSize = 512, hop = 128;
+    std::unique_ptr<juce::dsp::FFT> fft, classifyFft;
+    std::vector<float> window, ring, fftBuf, classifyBuf, prevLog, odfHist;
+    int ringSize = 4096, ringMask = 4095;
+    juce::int64 writePos = 0, pendingStart = 0, samplesSinceHit = 0, totalSamples = 0;
+    int hopCount = 0, histLen = 32, histPos = 0;
+    float prevOdf = 0.0f;
+    bool pending = false;
+
+    std::array<PendingOff, 32> pendingOffs {};
+    int numPendingOffs = 0;
+};
+
+} // namespace v2m
