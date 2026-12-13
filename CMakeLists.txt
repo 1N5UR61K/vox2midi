@@ -54,7 +54,8 @@ target_sources(Vox2Midi PRIVATE
     Source/ui/TakeView.cpp
     Source/ui/TempoBar.cpp
     Source/ui/DrumPad.cpp
-    Source/ui/BeatSequencer.cpp)
+    Source/ui/BeatSequencer.cpp
+    Source/ui/AudioClip.cpp)
 
 target_include_directories(Vox2Midi PRIVATE Source)
 

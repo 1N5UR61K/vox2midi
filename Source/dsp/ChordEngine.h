@@ -22,6 +22,71 @@ struct ChordSettings
     bool  dynamicVelocity = true;
     int   fixedVelocity   = 100;
     int   channel         = 1;
+    bool  listen          = false;  // learning the instrument from single notes (no chords, no MIDI)
+};
+
+// What Listen learns: how loud each overtone of a single note is next to its
+// fundamental, for this instrument and voice. Averaged over the last 5 notes.
+struct ChordTimbreData
+{
+    static constexpr int kHarmonics = 8, kMaxExamples = 5;
+    std::array<std::array<float, kHarmonics>, kMaxExamples> examples {};
+    std::array<int, kMaxExamples> notes {};
+    int count = 0, next = 0;
+
+    void add (int note, const std::array<float, kHarmonics>& h)
+    {
+        examples[(size_t) next] = h;
+        notes[(size_t) next] = note;
+        next = (next + 1) % kMaxExamples;
+        count = std::min (count + 1, kMaxExamples);
+    }
+    void clear() { count = 0; next = 0; }
+
+    // The average shape (overtone 1 = 1), or false when nothing is learned yet.
+    bool profile (std::array<float, kHarmonics>& p) const
+    {
+        if (count == 0) return false;
+        p.fill (0.0f);
+        for (int e = 0; e < count; ++e)
+            for (int h = 0; h < kHarmonics; ++h)
+                p[(size_t) h] += examples[(size_t) e][(size_t) h] / (float) count;
+        p[0] = 1.0f;
+        return true;
+    }
+
+    std::unique_ptr<juce::XmlElement> toXml() const
+    {
+        auto xml = std::make_unique<juce::XmlElement> ("ChordTimbre");
+        for (int e = 0; e < count; ++e)
+        {
+            const int i = (next - count + e + kMaxExamples * 2) % kMaxExamples;   // oldest first
+            juce::StringArray v;
+            for (auto x : examples[(size_t) i]) v.add (juce::String (x, 4));
+            auto* ex = xml->createNewChildElement ("Note");
+            ex->setAttribute ("note", notes[(size_t) i]);
+            ex->setAttribute ("h", v.joinIntoString (" "));
+        }
+        return xml;
+    }
+    void fromXml (const juce::XmlElement& xml)
+    {
+        clear();
+        for (auto* ex : xml.getChildWithTagNameIterator ("Note"))
+        {
+            auto tok = juce::StringArray::fromTokens (ex->getStringAttribute ("h"), " ", "");
+            if (tok.size() != kHarmonics) continue;
+            std::array<float, kHarmonics> h {};
+            for (int k = 0; k < kHarmonics; ++k) h[(size_t) k] = juce::jlimit (0.0f, 4.0f, tok[k].getFloatValue());
+            add (ex->getIntAttribute ("note", 60), h);
+        }
+    }
+};
+
+struct ChordTimbre
+{
+    juce::SpinLock lock;
+    ChordTimbreData data;
 };
 
 // Polyphonic audio (guitar, keys, several voices) -> chords as MIDI notes.
@@ -43,9 +108,10 @@ public:
 
     struct Change { int samplePos; int chord; int bassPc; };
 
-    void prepare (double sampleRate)
+    void prepare (double sampleRate, ChordTimbre* sharedTimbre = nullptr)
     {
         sr = sampleRate;
+        timbre = sharedTimbre;
         decim = std::max (1, (int) std::lround (sr / 11025.0));
         dsr = sr / decim;
         lp1.setLowpass (sr, dsr * 0.42, 0.5412);
@@ -78,8 +144,12 @@ public:
         candidateHops = 0;
         silentHops = 0;
         numChanges = 0;
+        listenNote = -1;
+        listenHops = 0;
+        listenTaken = false;
         currentChord.store (-1);
         currentBass.store (-1);
+        listenHeard.store (-1);
         levelDb.store (-100.0f);
     }
 
@@ -125,6 +195,8 @@ public:
     std::atomic<int>   currentChord { -1 };
     std::atomic<int>   currentBass  { -1 };
     std::atomic<float> levelDb      { -100.0f };
+    std::atomic<int>   listenHeard  { -1 };   // Listen: the single note being heard (-1 = none)
+    std::atomic<int>   learnedCount { 0 };    // Listen: notes learned so far (bumped on every new one)
 
     // Notes heard in one frame (exposed for the tests).
     struct Detection { int numNotes = 0; std::array<int, 6> notes {}; std::array<float, 6> weight {}; };
@@ -133,7 +205,9 @@ public:
     int lastFrameChord = -1;
 
     // Finds the notes in a (compressed) magnitude spectrum.
-    static Detection findNotes (const std::vector<float>& sp, double binHz, double nyquist)
+    using Profile = std::array<float, ChordTimbreData::kHarmonics>;
+
+    static Detection findNotes (const std::vector<float>& sp, double binHz, double nyquist, const Profile* profile = nullptr)
     {
         Peaks peaks;
         findPeaks (sp, binHz, peaks);
@@ -148,7 +222,7 @@ public:
             int count = 0;
             for (int n = kLowestNote; n <= kHighestNote; ++n)
             {
-                const float sc = salience (peaks, nyquist, n);
+                const float sc = salience (peaks, nyquist, n, profile);
                 sum += sc;
                 ++count;
                 if (sc > best)
@@ -172,7 +246,7 @@ public:
             d.notes[(size_t) d.numNotes] = bestNote;
             d.weight[(size_t) d.numNotes] = best / firstScore;
             ++d.numNotes;
-            removeHarmonics (peaks, nyquist, bestNote);
+            removeHarmonics (peaks, nyquist, bestNote, profile);
         }
         return d;
     }
@@ -232,7 +306,7 @@ private:
 
     static float tolerenceFor (int h) { return h <= 3 ? 0.025f : 0.035f; }
 
-    static float salience (const Peaks& p, double nyquist, int note)
+    static float salience (const Peaks& p, double nyquist, int note, const Profile* profile = nullptr)
     {
         const float f0 = noteHz (note);
         const int H = harmonicsFor (note, nyquist);
@@ -244,7 +318,9 @@ private:
             const float a = i >= 0 ? p.amp[(size_t) i] : 0.0f;
             if (h == 1) fundamental = a;
             strongest = std::max (strongest, a);
-            sum += w * a;
+            // Learned instrument: weigh each overtone by how strong it usually is.
+            const float weight = profile != nullptr ? juce::jlimit (0.1f, 1.2f, (*profile)[(size_t) h - 1]) : w;
+            sum += weight * a;
             w *= 0.8f;
         }
         // A note needs its own fundamental: this stops the octave below (whose
@@ -257,7 +333,7 @@ private:
     // Takes a found note's overtones out of the peak list, but only as much as
     // a smooth overtone series would have: an overtone that is much louder
     // than its neighbours is probably also another note, which then remains.
-    static void removeHarmonics (Peaks& p, double nyquist, int note)
+    static void removeHarmonics (Peaks& p, double nyquist, int note, const Profile* profile = nullptr)
     {
         const float f0 = noteHz (note);
         const int H = harmonicsFor (note, nyquist);
@@ -275,7 +351,12 @@ private:
             if (i < 0)
                 continue;
             float expected = amp[(size_t) h];
-            if (h > 1)
+            if (h > 1 && profile != nullptr)
+            {
+                // Learned: this overtone should be about profile[h] x the fundamental.
+                expected = std::min (expected, 1.3f * (*profile)[(size_t) h - 1] * amp[1] + 0.02f);
+            }
+            else if (h > 1)
             {
                 const float prev = amp[(size_t) h - 1];
                 const float next = h < H ? amp[(size_t) h + 1] : prev;
@@ -294,6 +375,15 @@ private:
         std::array<int, 6> heard {};
         int numHeard = 0;
 
+        if (s.listen)
+        {
+            // Learning: no chords, no MIDI.
+            if (activeChord >= 0) stopChord (out, samplePos);
+            if (lvl <= s.gateDb) { listenNote = -1; listenHops = 0; listenTaken = false; listenHeard.store (-1); return; }
+        }
+        else
+            listenHeard.store (-1);
+
         if (lvl > s.gateDb)
         {
             for (int k = 0; k < kFftSize; ++k)
@@ -311,7 +401,31 @@ private:
                 spec[b] = tilt * std::sqrt (fftBuf[b] / peak);
             }
 
-            const auto d = findNotes (spec, binHz, dsr * 0.5);
+            Profile prof {};
+            bool haveProfile = false;
+            if (timbre != nullptr)
+            {
+                const juce::SpinLock::ScopedTryLockType sl (timbre->lock);
+                if (sl.isLocked())
+                {
+                    haveProfile = timbre->data.profile (prof);
+                    cachedProfile = prof;
+                    cachedHave = haveProfile;
+                }
+                else
+                {
+                    prof = cachedProfile;
+                    haveProfile = cachedHave;
+                }
+            }
+
+            if (s.listen)
+            {
+                listenFrame (s);
+                return;
+            }
+
+            const auto d = findNotes (spec, binHz, dsr * 0.5, haveProfile ? &prof : nullptr);
             lastDetection = d;
 
             std::array<float, 12> chroma {};
@@ -425,6 +539,59 @@ private:
         addChange (pos, -1, -1);
     }
 
+    // Listen: one clear note held for ~0.3 s is learned once (its overtones,
+    // relative to the fundamental).
+    void listenFrame (const ChordSettings&)
+    {
+        Peaks peaks;
+        findPeaks (spec, binHz, peaks);
+        int bestNote = -1;
+        float best = 0.0f, second = 0.0f;
+        for (int n = kLowestNote; n <= kHighestNote; ++n)
+        {
+            const float sc = salience (peaks, dsr * 0.5, n);
+            if (sc > best) { second = best; best = sc; bestNote = n; }
+            else second = std::max (second, sc);
+        }
+        // A single note: clearly the strongest, and its octave below isn't a better fit.
+        if (bestNote < 0 || best <= 0.0f)
+        {
+            listenNote = -1; listenHops = 0; listenTaken = false;
+            listenHeard.store (-1);
+            return;
+        }
+        if (bestNote != listenNote) { listenNote = bestNote; listenHops = 0; listenTaken = false; }
+        listenHeard.store (bestNote);
+        ++listenHops;
+
+        const int needed = (int) std::ceil (300.0 / hopMs);
+        if (listenTaken || listenHops < needed || timbre == nullptr)
+            return;
+
+        const float f0 = noteHz (bestNote);
+        const int i1 = peakNear (peaks, f0, tolerenceFor (1));
+        if (i1 < 0 || peaks.amp[(size_t) i1] <= 0.0f)
+            return;
+        const float a1 = peaks.amp[(size_t) i1];
+        std::array<float, ChordTimbreData::kHarmonics> h {};
+        const int H = harmonicsFor (bestNote, dsr * 0.5);
+        for (int k = 1; k <= ChordTimbreData::kHarmonics; ++k)
+        {
+            if (k > H) { h[(size_t) k - 1] = 0.3f; continue; }   // above the analysis range: a neutral guess
+            const int i = peakNear (peaks, f0 * (float) k, tolerenceFor (k));
+            h[(size_t) k - 1] = juce::jlimit (0.0f, 4.0f, i >= 0 ? peaks.amp[(size_t) i] / a1 : 0.0f);
+        }
+        h[0] = 1.0f;
+
+        const juce::SpinLock::ScopedTryLockType sl (timbre->lock);
+        if (sl.isLocked())
+        {
+            timbre->data.add (bestNote, h);
+            listenTaken = true;
+            learnedCount.fetch_add (1);
+        }
+    }
+
     void addChange (int pos, int chord, int bassPc)
     {
         if (numChanges < (int) changes.size())
@@ -445,6 +612,12 @@ private:
 
     std::array<Change, 16> changes {};
     int numChanges = 0;
+
+    ChordTimbre* timbre = nullptr;
+    Profile cachedProfile {};
+    bool cachedHave = false;
+    int listenNote = -1, listenHops = 0;
+    bool listenTaken = false;
 };
 
 } // namespace v2m

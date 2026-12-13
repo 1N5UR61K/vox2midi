@@ -65,9 +65,9 @@ public:
     void paint (juce::Graphics&) override;
 
     std::function<void (const juce::String&)> onStatus;
+    void tap();   // the Tap button, or the T key
 
 private:
-    void tap();
 
     Vox2MidiProcessor& proc;
     TransportButton transport;

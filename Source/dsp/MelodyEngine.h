@@ -23,6 +23,7 @@ struct MelodySettings
     bool  dynamicVelocity = true;
     int   fixedVelocity   = 100;
     int   channel         = 1;
+    bool  mono            = true;   // off: a new note starts before the old one ends (legato, so synths can glide)
 };
 
 // Monophonic audio -> MIDI notes. Real-time safe after prepare().
@@ -61,6 +62,8 @@ public:
         voicedHops = 0;
         unvoicedHops = 0;
         lastBend = 8192;
+        legatoNote = -1;
+        sampleCount = 0;
         currentPitch.store (-1.0f);
         currentNote.store (-1);
         levelDb.store (-100.0f);
@@ -69,6 +72,7 @@ public:
     // Emits note-offs for anything still sounding.
     void allNotesOff (juce::MidiBuffer& out, int samplePos)
     {
+        endLegato (out, samplePos);
         if (activeNote >= 0)
             noteOff (out, samplePos);
     }
@@ -85,6 +89,9 @@ public:
             env = a > env ? a : env * envRelease;
 
             const float y = lp2.process (lp1.process (v));
+
+            if (legatoNote >= 0 && ++sampleCount >= legatoOffAt)
+                endLegato (out, i);
 
             if (++decimCount >= decim)
             {
@@ -165,8 +172,21 @@ private:
                 const float distNew = std::abs (median - (float) target);
                 if (distOld - distNew > 0.3f)
                 {
-                    noteOff (out, samplePos);
-                    noteOn (out, samplePos, target, velocityFor (lvl, s), s);
+                    if (s.mono)
+                    {
+                        noteOff (out, samplePos);
+                        noteOn (out, samplePos, target, velocityFor (lvl, s), s);
+                    }
+                    else
+                    {
+                        // Legato: the new note first, the old one ends a moment later.
+                        endLegato (out, samplePos);
+                        const int old = activeNote;
+                        noteOn (out, samplePos, target, velocityFor (lvl, s), s);
+                        legatoNote = old;
+                        sampleCount = 0;
+                        legatoOffAt = (juce::int64) (0.012 * sr);
+                    }
                 }
             }
         }
@@ -203,8 +223,16 @@ private:
         currentNote.store (note);
     }
 
+    void endLegato (juce::MidiBuffer& out, int pos)
+    {
+        if (legatoNote < 0) return;
+        out.addEvent (juce::MidiMessage::noteOff (activeChannel, legatoNote), pos);
+        legatoNote = -1;
+    }
+
     void noteOff (juce::MidiBuffer& out, int pos)
     {
+        endLegato (out, pos);
         out.addEvent (juce::MidiMessage::noteOff (activeChannel, activeNote), pos);
         if (lastBend != 8192)
         {
@@ -228,6 +256,8 @@ private:
     std::array<float, kHistory> history {};
     int historyPos = 0, voicedHops = 0, unvoicedHops = 0;
     int lastBend = 8192;
+    int legatoNote = -1;                       // the old note, still held for a moment (mono off)
+    juce::int64 sampleCount = 0, legatoOffAt = 0;
 };
 
 } // namespace v2m

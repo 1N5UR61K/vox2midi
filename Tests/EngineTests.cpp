@@ -4,6 +4,7 @@
 #include "dsp/MelodyEngine.h"
 #include "dsp/BeatEngine.h"
 #include "dsp/ChordEngine.h"
+#include "dsp/AudioAnalysis.h"
 #include "Take.h"
 #include "MidiFileUtils.h"
 #include <set>
@@ -488,6 +489,289 @@ void testTake()
     f.deleteFile();
 }
 
+// Undo / redo, duplicate, transpose, crop.
+void testTakeEditing()
+{
+    std::cout << "Take: undo / redo, duplicate, transpose, crop\n";
+    Take take;
+    auto on  = [&] (double b, int n, NoteKind k = NoteKind::Melody) { take.apply ({ b, TakeEvent::NoteOn, (int) k, 1, n, 100 }); };
+    auto off = [&] (double b, int n) { take.apply ({ b, TakeEvent::NoteOff, 0, 1, n, 0 }); };
+    on (0.0, 60); off (1.0, 60);
+    on (1.0, 62); off (2.0, 62);
+    on (4.5, 64); off (5.0, 64);
+    on (0.0, 36, NoteKind::Beat); off (0.1, 36);
+
+    auto pitches = [&]
+    {
+        juce::String s;
+        for (auto& n : take.notes()) if (n.kind == NoteKind::Melody) s << n.note << "@" << juce::String (n.start, 2) << " ";
+        return s.trim();
+    };
+    const auto before = pitches();
+
+    // Edit: delete the first note.
+    take.notes()[0].selected = true;
+    take.checkpoint (NoteKind::Melody);
+    take.deleteSelected (NoteKind::Melody);
+    check (take.count (NoteKind::Melody, false) == 2 && take.canUndo (NoteKind::Melody), "deleted one, can undo");
+    check (! take.canUndo (NoteKind::Beat), "the beat take has its own history");
+
+    // A note recorded after the edit must survive the undo.
+    on (6.0, 67); off (6.5, 67);
+    check (take.undo (NoteKind::Melody), "undo");
+    check (pitches() == before + " 67@6.00", "undo brings the note back, keeps the new one: " + pitches());
+    check (take.count (NoteKind::Beat, false) == 1, "undo leaves the beat take alone");
+    check (take.redo (NoteKind::Melody) && take.count (NoteKind::Melody, false) == 3, "redo deletes it again: " + pitches());
+    take.undo (NoteKind::Melody);
+
+    // Duplicate the selection one bar later; the copies become the selection.
+    take.selectAll (NoteKind::Melody, false);
+    for (auto& n : take.notes()) n.selected = n.kind == NoteKind::Melody && n.start < 2.0;
+    take.checkpoint (NoteKind::Melody);
+    const int dup = take.duplicateSelected (NoteKind::Melody, 4.0);
+    int selected = 0, at4 = 0;
+    for (auto& n : take.notes()) { selected += n.selected ? 1 : 0; at4 += (n.kind == NoteKind::Melody && n.start == 4.0 && n.note == 60) ? 1 : 0; }
+    check (dup == 2 && selected == 2 && at4 == 1, "duplicate: 2 copies a bar later, selected: " + pitches());
+
+    // Octave up, and the edge of the MIDI range.
+    take.checkpoint (NoteKind::Melody);
+    take.transposeSelected (NoteKind::Melody, 12);
+    bool up = false;
+    for (auto& n : take.notes()) up |= n.selected && n.note == 72;
+    check (up, "transpose an octave up: " + pitches());
+    take.undo (NoteKind::Melody);
+    take.undo (NoteKind::Melody);
+    check (pitches() == before + " 67@6.00", "two undos: back to before the duplicate: " + pitches());
+
+    // Crop to bar 2 (beats 4..8), moved to start at beat 12.
+    take.checkpoint (NoteKind::Melody);
+    take.crop (NoteKind::Melody, 4.0, 8.0, 12.0);
+    check (pitches() == "64@12.50 67@14.00", "crop keeps bar 2, moved to beat 12: " + pitches());
+    check (take.count (NoteKind::Beat, false) == 1, "crop leaves other modes alone");
+    take.undo (NoteKind::Melody);
+    check (pitches() == before + " 67@6.00", "crop is undoable: " + pitches());
+
+    // A note longer than the crop is cut at its end.
+    on (20.0, 70); off (30.0, 70);
+    take.crop (NoteKind::Melody, 20.0, 24.0, 0.0);
+    check (take.count (NoteKind::Melody, false) == 1 && std::abs (take.notes().back().end - 4.0) < 1e-9, "long note cut at the crop's end");
+
+    // Clear (as the Clear button does it) and undo.
+    take.checkpoint (NoteKind::Melody);
+    take.clear (NoteKind::Melody);
+    check (take.count (NoteKind::Melody, false) == 0, "cleared");
+    take.undo (NoteKind::Melody);
+    check (take.count (NoteKind::Melody, false) == 1, "clear is undoable");
+}
+
+// Hits are reported at the moment the sound starts, not when it was recognised.
+void testOnsetTiming (double sr)
+{
+    std::cout << "Beat onset timing @ " << sr << " Hz\n";
+    juce::Random rng (40);
+    const juce::String pattern = "KSHKSHKSHKSH";
+    std::vector<double> times;
+    std::vector<float> audio ((size_t) (sr * 4.0), 0.0f);
+    for (int i = 0; i < pattern.length(); ++i)
+    {
+        const double t = 0.2 + 0.3 * i + 0.013 * (i % 3);
+        times.push_back (t);
+        if (pattern[i] == 'K') addKick (audio, sr, t, 0.5f, rng);
+        if (pattern[i] == 'S') addSnare (audio, sr, t, 0.4f, rng);
+        if (pattern[i] == 'H') addHat (audio, sr, t, 0.3f, rng);
+    }
+    addNoiseFloor (audio, 0.001f, rng);
+
+    BeatEngine engine;
+    engine.prepare (sr, nullptr);
+    BeatSettings s;
+    juce::MidiBuffer buf;
+    std::vector<double> onsets, fired;
+    for (int start = 0; start < (int) audio.size(); start += 256)
+    {
+        const int n = std::min (256, (int) audio.size() - start);
+        buf.clear();
+        engine.process (audio.data() + start, n, buf, s);
+        for (int h = 0; h < engine.getNumHits(); ++h)
+        {
+            onsets.push_back ((start + engine.getHit (h).onset) / sr);
+            fired.push_back ((start + engine.getHit (h).samplePos) / sr);
+        }
+    }
+    double worst = 0.0, mean = 0.0, worstFired = 0.0;
+    const size_t m = std::min (onsets.size(), times.size());
+    for (size_t i = 0; i < m; ++i)
+    {
+        worst = std::max (worst, std::abs (onsets[i] - times[i]));
+        mean += (onsets[i] - times[i]) / (double) m;
+        worstFired = std::max (worstFired, fired[i] - times[i]);
+    }
+    check (onsets.size() == times.size() && worst < 0.006,
+           juce::String ((int) onsets.size()) + " hits, onset error mean " + juce::String (mean * 1000.0, 1) + " ms, worst "
+           + juce::String (worst * 1000.0, 1) + " ms (MIDI goes out up to " + juce::String (worstFired * 1000.0, 1) + " ms after)");
+}
+
+// A pad whose input is off never gets a hit: kick/snare/hat go to a close pad, others are dropped.
+void testPadInputOff (double sr)
+{
+    std::cout << "Pad input off\n";
+    BeatSettings s;
+    s.enabled = kAllPads & ~1u;   // kick off
+    juce::Random rng (41);
+    std::vector<float> audio ((size_t) (sr * 3.0), 0.0f);
+    for (int i = 0; i < 8; ++i)
+        (i % 2 == 0 ? addKick : addSnare) (audio, sr, 0.2 + 0.3 * i, 0.45f, rng, 0.0f);
+    addNoiseFloor (audio, 0.001f, rng);
+    BeatEngine engine;
+    engine.prepare (sr, nullptr);
+    auto ev = run (engine, audio, sr, s);
+    int kicks = 0, snares = 0, ons = 0;
+    for (auto& e : ev)
+        if (e.on) { ++ons; kicks += e.note == 36 ? 1 : 0; snares += e.note == 38 ? 1 : 0; }
+    check (kicks == 0 && ons == 8 && snares == 8, "kick input off: " + juce::String (kicks) + " kicks, " + juce::String (snares)
+                                                     + " snares of " + juce::String (ons) + " hits (kicks went to the snare)");
+
+    s.enabled = kAllPads & ~3u;   // kick and snare off: kicks go to the hat, snares to the hat
+    BeatEngine e2;
+    e2.prepare (sr, nullptr);
+    auto ev2 = run (e2, audio, sr, s);
+    int bad = 0, n2 = 0;
+    for (auto& e : ev2) if (e.on) { ++n2; bad += (e.note == 36 || e.note == 38) ? 1 : 0; }
+    check (bad == 0, "kick and snare off: none of the " + juce::String (n2) + " hits went to them");
+}
+
+// Mono off: each new note starts before the old one ends (legato), and still one note-off each.
+void testLegato (double sr)
+{
+    std::cout << "Melody legato (Mono off)\n";
+    juce::Random rng (42);
+    const std::vector<float> notes { 60, 62, 64, 65, 67 };
+    std::vector<float> audio ((size_t) (sr * 2.0), 0.0f);
+    // A continuous line: every note runs straight into the next.
+    for (size_t i = 0; i < notes.size(); ++i)
+        addVoice (audio, sr, 0.1 + 0.3 * (double) i, 0.31, notes[i], 0.3f, rng);
+    addNoiseFloor (audio, 0.001f, rng);
+
+    for (bool mono : { true, false })
+    {
+        MelodyEngine engine;
+        engine.prepare (sr);
+        MelodySettings s;
+        s.mono = mono;
+        auto ev = run (engine, audio, sr, s);
+        int overlaps = 0, ons = 0, offs = 0, maxHeld = 0, held = 0;
+        for (auto& e : ev)
+        {
+            if (e.on) { ++ons; ++held; overlaps += held > 1 ? 1 : 0; }
+            else { ++offs; --held; }
+            maxHeld = std::max (maxHeld, held);
+        }
+        if (mono)
+            check (ons == 5 && maxHeld == 1, "mono: 5 notes, never two at once (" + juce::String (ons) + " notes, max held " + juce::String (maxHeld) + ")");
+        else
+            check (ons == 5 && offs == 5 && overlaps == 4 && maxHeld == 2,
+                   "legato: 5 notes, each of the 4 changes overlaps (" + juce::String (overlaps) + " overlaps, " + juce::String (offs) + " offs)");
+    }
+}
+
+// Listen learns single notes (at most 5), plays nothing, and chords still come out right afterwards.
+void testChordListen (double sr)
+{
+    std::cout << "Chord Listen\n";
+    ChordTimbre timbre;
+    ChordEngine engine;
+    engine.prepare (sr, &timbre);
+    ChordSettings s;
+    s.listen = true;
+
+    juce::Random rng (43);
+    const std::vector<int> learn { 48, 52, 55, 60, 64, 67, 57 };
+    std::vector<float> audio ((size_t) (sr * (0.8 * (double) learn.size() + 0.3)), 0.0f);
+    for (size_t i = 0; i < learn.size(); ++i)
+        addTone (audio, sr, 0.1 + 0.8 * (double) i, 0.6, learn[i], 0.25f, rng);
+    addNoiseFloor (audio, 0.001f, rng);
+    auto ev = run (engine, audio, sr, s);
+    check (ev.empty(), "listening plays no MIDI (" + juce::String ((int) ev.size()) + " events)");
+    check (engine.learnedCount.load() == (int) learn.size(), "learned every note once: " + juce::String (engine.learnedCount.load()));
+    check (timbre.data.count == ChordTimbreData::kMaxExamples, "keeps the last 5: " + juce::String (timbre.data.count));
+
+    auto xml = timbre.data.toXml();
+    ChordTimbreData copy;
+    copy.fromXml (*xml);
+    auto byAge = [] (const ChordTimbreData& d)
+    {
+        juce::String s;
+        for (int e = 0; e < d.count; ++e)
+            s << d.notes[(size_t) ((d.next - d.count + e + 2 * ChordTimbreData::kMaxExamples) % ChordTimbreData::kMaxExamples)] << " ";
+        return s;
+    };
+    check (copy.count == timbre.data.count && byAge (copy) == byAge (timbre.data),
+           "learned notes XML round-trip: " + byAge (timbre.data) + "-> " + byAge (copy));
+
+    // With what it learned, the chord test still passes.
+    ChordEngine after;
+    after.prepare (sr, &timbre);
+    ChordSettings cs;
+    auto ev2 = run (after, makeChords (sr, 21, 0.12f), sr, cs);
+    std::vector<std::set<int>> groups;
+    double last = -1.0;
+    for (auto& e : ev2)
+        if (e.on)
+        {
+            if (groups.empty() || e.time - last > 0.01) groups.push_back ({});
+            last = e.time;
+            groups.back().insert (e.note % 12);
+        }
+    int correct = 0;
+    for (size_t i = 0; i < std::min (groups.size(), chordCases().size()); ++i)
+    {
+        std::set<int> want;
+        for (auto n : chordCases()[i].notes) want.insert (n % 12);
+        correct += groups[i] == want ? 1 : 0;
+    }
+    check ((int) groups.size() == (int) chordCases().size() && correct == (int) chordCases().size(),
+           "chords after Listen: " + juce::String (correct) + "/" + juce::String ((int) chordCases().size()));
+}
+
+// Tempo (the Recursive sampler's detector) and key of a synthetic loop.
+void testTempoAndKey()
+{
+    std::cout << "Tempo and key detection\n";
+    const double sr = 44100.0;
+    for (double bpm : { 92.0, 128.0, 140.0 })
+    {
+        juce::Random rng (44);
+        const double beat = 60.0 / bpm;
+        std::vector<float> audio ((size_t) (sr * beat * 32.0), 0.0f);
+        for (int b = 0; b < 32; ++b)
+        {
+            const double t = b * beat;
+            if (b % 2 == 0) addKick (audio, sr, t, 0.5f, rng);
+            else            addSnare (audio, sr, t, 0.4f, rng);
+            addHat (audio, sr, t + beat * 0.5, 0.2f, rng);
+        }
+        double conf = 0.0;
+        const double got = analysis::detectTempo (audio.data(), nullptr, (int) audio.size(), sr, &conf);
+        check (std::abs (got - bpm) < 0.6, "loop at " + juce::String (bpm, 0) + " BPM: heard " + juce::String (got, 2)
+                                               + " (confidence " + juce::String (conf, 1) + ")");
+    }
+
+    // A melody in A minor (A C E, D F A, E G# B, A C E...), and one in Eb major.
+    auto keyOf = [&] (const std::vector<std::vector<int>>& chords)
+    {
+        juce::Random rng (45);
+        std::vector<float> audio ((size_t) (sr * 1.0 * (double) chords.size() + sr * 0.2), 0.0f);
+        for (size_t i = 0; i < chords.size(); ++i)
+            for (int n : chords[i])
+                addTone (audio, sr, 1.0 * (double) i, 0.95, n, 0.15f, rng);
+        return analysis::keyName (analysis::detectKey (audio.data(), (int) audio.size(), sr));
+    };
+    const auto aMinor = keyOf ({ { 45, 57, 60, 64 }, { 50, 62, 65, 69 }, { 52, 56, 59, 64 }, { 45, 57, 60, 64 }, { 53, 60, 65, 69 }, { 52, 59, 64, 68 }, { 45, 57, 64, 72 } });
+    check (aMinor == "Am", "A minor progression: " + aMinor);
+    const auto ebMajor = keyOf ({ { 39, 55, 58, 63 }, { 44, 56, 60, 63 }, { 46, 58, 62, 65 }, { 39, 55, 58, 63 }, { 36, 55, 60, 63 }, { 46, 58, 62, 65 }, { 39, 58, 63, 67 } });
+    check (ebMajor == "Eb", "Eb major progression: " + ebMajor);
+}
+
 void testSilence (double sr)
 {
     std::cout << "Silence / noise floor\n";
@@ -560,6 +844,13 @@ int main()
     }
     testChordSingleNote();
     testTake();
+    testTakeEditing();
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+        testOnsetTiming (sr);
+    testPadInputOff (48000.0);
+    testLegato (48000.0);
+    testChordListen (48000.0);
+    testTempoAndKey();
     testSilence (48000.0);
 
     std::cout << (failures == 0 ? "\nALL TESTS PASSED\n" : "\nFAILURES: ") << (failures == 0 ? "" : juce::String (failures).toStdString()) << "\n";

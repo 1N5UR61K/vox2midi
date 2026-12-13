@@ -7,6 +7,7 @@
 #include "ui/BeatSequencer.h"
 #include "ui/TakeView.h"
 #include "ui/TempoBar.h"
+#include "ui/AudioClip.h"
 
 namespace v2m
 {
@@ -50,6 +51,19 @@ private:
     juce::Colour accent = theme::melody;
 };
 
+// A small button with a drawn icon: undo / redo arrows, or a chevron for the pad sets.
+class IconButton : public juce::Button
+{
+public:
+    enum class Icon { Undo, Redo, Left, Right };
+    IconButton (Icon i) : juce::Button ("icon"), icon (i) {}
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+    bool framed = true;
+
+private:
+    Icon icon;
+};
+
 class Vox2MidiEditor : public juce::AudioProcessorEditor,
                        private juce::Timer
 {
@@ -59,19 +73,26 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void parentHierarchyChanged() override;
 
 private:
     void timerCallback() override;
     void updateMode();
     void updateTakeTools();
+    void updatePadSet();
     void loadAudio();
     void convert();
     void saveFile (const juce::File& source);
     void clearTake();
+    void undo();
+    void redo();
+    void toggleTransport();
     void setStatus (const juce::String&, bool error = false);
     int sidePanelWidth() const;
 
-    static constexpr int kMinWidth = 1000, kMinHeight = 700, kMaxWidth = 2400, kMaxHeight = 1600;
+    static constexpr int kMinWidth = 1100, kMinHeight = 720, kMaxWidth = 2400, kMaxHeight = 1600;
     static constexpr const char* kWidthProp  = "editorWidth";
     static constexpr const char* kHeightProp = "editorHeight";
 
@@ -90,26 +111,31 @@ private:
 
     // Tempo strip + the take's tools
     TempoBar tempoBar;
-    juce::TextButton clearTakeButton { "Clear" }, saveTakeButton { "Save .mid..." };
+    IconButton undoButton { IconButton::Icon::Undo }, redoButton { IconButton::Icon::Redo };
+    juce::TextButton snapButton { "Snap" }, cropButton { "Crop" }, clearTakeButton { "Clear" }, saveTakeButton { "Save..." };
     MidiDragTile takeTile;
     juce::ComboBox takeLimitBox;
     std::unique_ptr<ComboAttachment> takeLimitAtt;
-    int shownTakeCount = -1, shownTakeSelected = -1, shownAutoSaves = 0;
+    int shownTakeCount = -1, shownTakeSelected = -1, shownAutoSaves = 0, shownTakeVersion = -1;
 
     // The take (all modes)
     TakeView takeView;
 
     // Melody settings
     Knob mGate, mConf, mStability, mRelease, mOctave, mBendRange;
-    juce::ToggleButton bendToggle { "Pitch bend" };
-    std::unique_ptr<ButtonAttachment> bendAtt;
+    juce::ToggleButton bendToggle { "Pitch bend" }, monoToggle { "Mono" };
+    std::unique_ptr<ButtonAttachment> bendAtt, monoAtt;
 
     // Chord settings
     Knob cGate, cMatch, cStability, cRelease, cOctave;
-    juce::Label chordHint;
+    juce::Label chordHint, listenLabel;
+    juce::TextButton listenButton { "Listen" }, forgetButton { "Forget" };
+    int shownLearned = -1;
 
     // Beat page
     std::vector<std::unique_ptr<DrumPad>> pads;
+    IconButton prevSetButton { IconButton::Icon::Left }, nextSetButton { IconButton::Icon::Right };
+    juce::Rectangle<int> padArea;
     BeatSequencer sequencer;
     Knob bGate, bSens, bRetrigger, bLength;
     juce::TextButton clearAllButton { "Clear all training" };
@@ -123,10 +149,12 @@ private:
 
     // Footer: audio file -> MIDI
     juce::TextButton loadButton { "Load audio..." }, convertButton { "Convert" }, saveButton { "Save .mid..." };
-    juce::Label fileLabel, statusLabel, headAudio;
+    juce::Label statusLabel, headAudio;
+    AudioClipView clipView;
     MidiDragTile dragTile;
-    juce::File audioFile, convertedFile;
+    juce::File convertedFile;
     std::unique_ptr<juce::FileChooser> chooser;
+    std::unique_ptr<AudioFilePreview> filePreview;
     std::shared_ptr<std::atomic<float>> convertProgress;
     bool converting = false;
 

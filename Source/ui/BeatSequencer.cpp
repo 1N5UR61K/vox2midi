@@ -116,18 +116,37 @@ void BeatSequencer::paint (juce::Graphics& g)
     g.drawText ("BEAT LOOP", r.removeFromTop (24.0f), juce::Justification::centredLeft);
 
     const auto grid = gridArea();
-    const int lanes = kNumDrumSlots;
+
+    // The lanes: the pads of the set on screen, plus any other pad with notes in the loop.
+    std::array<int, kNumDrumSlots> row {};
+    row.fill (-1);
+    std::vector<int> lanesShown;
+    {
+        uint32_t used = 0;
+        for (int s = 0; s < pattern.loopSteps(); ++s)
+            for (int i = 0; i < pattern.steps[(size_t) s].count; ++i)
+                used |= 1u << pattern.steps[(size_t) s].notes[(size_t) i].lane;
+        const int set = proc.getPadSet();
+        for (int lane = 0; lane < kNumDrumSlots; ++lane)
+            if (lane / kPadsPerSet == set || (used & (1u << lane)) != 0)
+            {
+                row[(size_t) lane] = (int) lanesShown.size();
+                lanesShown.push_back (lane);
+            }
+    }
+    const int lanes = (int) lanesShown.size();
     const float laneH = grid.getHeight() / (float) lanes;
     const float stepW = grid.getWidth() / (float) kShownSteps;
 
     // Lanes and step cells
-    for (int lane = 0; lane < lanes; ++lane)
+    for (int r = 0; r < lanes; ++r)
     {
-        const float y = grid.getY() + (float) lane * laneH;
-        g.setColour (theme::dim);
-        g.setFont (theme::font (11.0f, true));
-        g.drawText (juce::String (drumSlotName (lane)).toUpperCase(),
-                    juce::Rectangle<float> (grid.getX() - 52.0f, y, 50.0f, laneH), juce::Justification::centredLeft);
+        const int lane = lanesShown[(size_t) r];
+        const float y = grid.getY() + (float) r * laneH;
+        g.setColour (lane / kPadsPerSet == proc.getPadSet() ? theme::dim : theme::dim.withAlpha (0.6f));
+        g.setFont (theme::font (std::min (11.0f, laneH * 0.8f), true));
+        g.drawText (proc.getPadName (lane).toUpperCase(),
+                    juce::Rectangle<float> (grid.getX() - 52.0f, y, 50.0f, laneH), juce::Justification::centredLeft, true);
 
         for (int s = 0; s < kShownSteps; ++s)
         {
@@ -150,8 +169,10 @@ void BeatSequencer::paint (juce::Graphics& g)
 
     // Notes
     const double loopBeats = pattern.loopBeats();
+    juce::ignoreUnused (stepW);
     const int64_t passStart = (int64_t) std::floor (clock / loopBeats) * pattern.loopSteps();
-    const bool refreshing = proc.apvts.getRawParameterValue (ParamIDs::seqRefresh)->load() > 0.5f;
+    const bool refreshing = proc.isRefreshActive();
+    const auto q = proc.getQuantize();
 
     for (int s = 0; s < pattern.loopSteps(); ++s)
     {
@@ -159,10 +180,13 @@ void BeatSequencer::paint (juce::Graphics& g)
         for (int i = 0; i < step.count; ++i)
         {
             const auto& n = step.notes[(size_t) i];
-            const int notePage = pattern.bars == 4 && n.pos >= kShownBeats ? 1 : 0;
-            const double inPage = (double) n.pos - notePage * kShownBeats;
+            if (row[(size_t) n.lane] < 0) continue;
+            double pos = q.snap ((double) n.pos);   // drawn where it plays
+            if (pos >= loopBeats) pos -= loopBeats;
+            const int notePage = pattern.bars == 4 && pos >= kShownBeats ? 1 : 0;
+            const double inPage = pos - notePage * kShownBeats;
             const float x = grid.getX() + (float) (inPage / kShownBeats) * grid.getWidth();
-            const float y = grid.getY() + (float) n.lane * laneH;
+            const float y = grid.getY() + (float) row[(size_t) n.lane] * laneH;
             auto box = juce::Rectangle<float> (x, y + 3.0f, std::max (4.0f, stepW - 3.0f), laneH - 6.0f);
             const float vel = 0.35f + 0.65f * (float) n.velocity / 127.0f;
 
@@ -190,7 +214,15 @@ void BeatSequencer::paint (juce::Graphics& g)
         g.fillRect (px - 1.0f, grid.getY(), 2.0f, grid.getHeight());
     }
 
-    if (! running)
+    // Refresh clicked on, waiting for the top of the loop
+    if (proc.apvts.getRawParameterValue (ParamIDs::seqRefresh)->load() > 0.5f && ! refreshing)
+    {
+        g.setColour (accent);
+        g.setFont (theme::font (11.0f, true));
+        g.drawText ("Refresh starts at the top of the loop", juce::Rectangle<float> (grid.getX(), grid.getY() - 14.0f, grid.getWidth(), 12.0f),
+                    juce::Justification::centredRight);
+    }
+    else if (! running)
     {
         g.setColour (theme::dim);
         g.setFont (theme::font (11.0f, true));

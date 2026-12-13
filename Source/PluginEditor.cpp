@@ -100,13 +100,72 @@ void MidiDragTile::mouseDrag (const juce::MouseEvent& e)
 }
 
 // ---------------------------------------------------------------------------
+// IconButton
+// ---------------------------------------------------------------------------
+void IconButton::paintButton (juce::Graphics& g, bool over, bool down)
+{
+    auto r = getLocalBounds().toFloat().reduced (0.5f);
+    if (framed)
+    {
+        g.setColour (theme::panelHi.brighter (over ? 0.1f : 0.0f));
+        g.fillRoundedRectangle (r, 6.0f);
+        g.setColour (theme::line);
+        g.drawRoundedRectangle (r, 6.0f, 1.0f);
+    }
+    const auto c = ! isEnabled() ? theme::dim.withAlpha (0.4f) : over ? theme::text : theme::dim;
+    g.setColour (c);
+    auto box = r.withSizeKeepingCentre (14.0f, 14.0f).translated (down ? 0.5f : 0.0f, down ? 0.5f : 0.0f);
+
+    juce::Path p;
+    if (icon == Icon::Undo || icon == Icon::Redo)
+    {
+        // A hooked arrow: a half circle with a head at its start
+        const bool undo = icon == Icon::Undo;
+        const float cx = box.getCentreX(), cy = box.getCentreY() + 1.0f, rad = 5.0f;
+        juce::Path arc;
+        arc.addCentredArc (cx, cy, rad, rad, 0.0f, undo ? -juce::MathConstants<float>::halfPi : juce::MathConstants<float>::halfPi,
+                           undo ? juce::MathConstants<float>::pi * 0.9f : -juce::MathConstants<float>::pi * 0.9f, true);
+        g.strokePath (arc, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        const float hx = undo ? cx - rad : cx + rad, hy = cy;
+        p.addTriangle (hx - 3.5f, hy - 1.0f, hx + 3.5f, hy - 1.0f, hx, hy - 5.5f);
+        g.fillPath (p);
+    }
+    else
+    {
+        const bool left = icon == Icon::Left;
+        const float cx = box.getCentreX(), cy = box.getCentreY();
+        p.startNewSubPath (cx + (left ? 3.0f : -3.0f), cy - 6.0f);
+        p.lineTo (cx + (left ? -3.0f : 3.0f), cy);
+        p.lineTo (cx + (left ? 3.0f : -3.0f), cy + 6.0f);
+        g.strokePath (p, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Editor
 // ---------------------------------------------------------------------------
+namespace
+{
+// Nothing but the take view (and text being typed) takes the keyboard, so
+// Space, T and Ctrl+Z always reach the editor.
+void noKeyboardFocus (juce::Component& c)
+{
+    for (auto* child : c.getChildren())
+    {
+        if (dynamic_cast<juce::Button*> (child) != nullptr || dynamic_cast<juce::ComboBox*> (child) != nullptr
+            || dynamic_cast<juce::Slider*> (child) != nullptr)
+            child->setWantsKeyboardFocus (false);
+        noKeyboardFocus (*child);
+    }
+}
+
+juce::String kindWord (Mode m) { return m == Mode::Beat ? "beat" : m == Mode::Chord ? "chord" : "melody"; }
+}
+
 Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
     : AudioProcessorEditor (p), proc (p),
       tempoBar (p),
       takeView (p),
-      sequencer (p),
       mGate      (p.apvts, ParamIDs::mGate,      "GATE",       "Input level needed before anything plays"),
       mConf      (p.apvts, ParamIDs::mConf,      "CONFIDENCE", "How clearly pitched the sound must be. Raise it if breaths or consonants trigger notes"),
       mStability (p.apvts, ParamIDs::mStability, "STABILITY",  "How long a pitch must hold before it triggers. Higher = fewer glitches, more latency"),
@@ -118,15 +177,18 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
       cStability (p.apvts, ParamIDs::cStability, "STABILITY",  "How long a chord must hold before it plays. Higher = fewer flickers between chords, more latency"),
       cRelease   (p.apvts, ParamIDs::cRelease,   "RELEASE",    "How long the chord can fade or drop out before its notes end"),
       cOctave    (p.apvts, ParamIDs::cOctave,    "OCTAVE",     "Shift the chords up or down in octaves"),
+      sequencer (p),
       bGate      (p.apvts, ParamIDs::bGate,      "GATE",       "Hits quieter than this are ignored"),
       bSens      (p.apvts, ParamIDs::bSens,      "SENSITIVITY","Higher catches softer hits; lower ignores ghost notes"),
       bRetrigger (p.apvts, ParamIDs::bRetrigger, "RETRIGGER",  "Minimum time between two hits. Raise it if one sound gives two hits"),
       bLength    (p.apvts, ParamIDs::bLength,    "NOTE LENGTH","How long each drum note is held (most drum samplers ignore it)"),
       velocityKnob      (p.apvts, ParamIDs::velocity, "VELOCITY", "Velocity used when dynamic velocity is off"),
       velocityKnobChord (p.apvts, ParamIDs::velocity, "VELOCITY", "Velocity used when dynamic velocity is off"),
-      velocityKnobBeat  (p.apvts, ParamIDs::velocity, "VELOCITY", "Velocity used when dynamic velocity is off")
+      velocityKnobBeat  (p.apvts, ParamIDs::velocity, "VELOCITY", "Velocity used when dynamic velocity is off"),
+      clipView (p)
 {
     setLookAndFeel (&lnf);
+    setWantsKeyboardFocus (true);
 
     // Header -------------------------------------------------------------
     for (auto* b : { &melodyButton, &chordButton, &beatButton })
@@ -165,13 +227,34 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
     tempoBar.onStatus = [this] (const juce::String& s) { setStatus (s); };
     addAndMakeVisible (tempoBar);
 
-    clearTakeButton.setTooltip ("Clear this mode's take (asks first)");
+    undoButton.setTooltip ("Undo the last edit of this take (Ctrl+Z)");
+    undoButton.onClick = [this] { undo(); };
+    redoButton.setTooltip ("Redo (Ctrl+Y)");
+    redoButton.onClick = [this] { redo(); };
+    snapButton.setTooltip ("Snap the view: to the selected notes, or to the whole bars in view");
+    snapButton.onClick = [this]
+    {
+        juce::PopupMenu m;
+        m.addItem (1, "Snap to selection", takeView.numSelected() > 0);
+        m.addItem (2, "Snap to whole bars");
+        juce::Component::SafePointer<Vox2MidiEditor> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&snapButton),
+                         [safe] (int r)
+                         {
+                             if (safe == nullptr) return;
+                             if (r == 1) safe->takeView.snapToSelection();
+                             if (r == 2) safe->takeView.snapToVisible();
+                         });
+    };
+    cropButton.setTooltip ("Crop the take to the whole bars in view. Recording goes on right after it.");
+    cropButton.onClick = [this] { setStatus (takeView.cropToVisible()); updateTakeTools(); };
+    clearTakeButton.setTooltip ("Clear this mode's take (Ctrl+Z brings it back)");
     clearTakeButton.onClick = [this] { clearTake(); };
-    addAndMakeVisible (clearTakeButton);
-
     saveTakeButton.setTooltip ("Save the selected notes (or the whole take) as a .mid file");
     saveTakeButton.onClick = [this] { saveFile (takeView.exportMidi()); };
-    addAndMakeVisible (saveTakeButton);
+    for (juce::Component* c : { (juce::Component*) &undoButton, (juce::Component*) &redoButton, (juce::Component*) &snapButton,
+                                (juce::Component*) &cropButton, (juce::Component*) &clearTakeButton, (juce::Component*) &saveTakeButton })
+        addAndMakeVisible (c);
 
     takeLimitBox.addItemList (Vox2MidiProcessor::takeLimitNames(), 1);
     takeLimitBox.setTooltip ("Longest take. When a take gets this long it's saved as .mid in Documents\\Vox2Midi\\Takes\n"
@@ -192,9 +275,15 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
     for (auto* k : { &mGate, &mConf, &mStability, &mRelease, &mOctave, &mBendRange, &velocityKnob })
         addChildComponent (k);
 
-    bendToggle.setTooltip ("Send pitch bend so the synth follows slides and vibrato");
+    bendToggle.setTooltip ("Send pitch bend so the synth follows slides and vibrato (also kept in the take)");
     addChildComponent (bendToggle);
     bendAtt = std::make_unique<ButtonAttachment> (p.apvts, ParamIDs::mBend, bendToggle);
+
+    monoToggle.setTooltip ("On: one note at a time, each ends before the next starts.\n"
+                           "Off: each new note starts just before the last one ends (legato),\n"
+                           "so a synth set to legato or portamento glides between them.");
+    addChildComponent (monoToggle);
+    monoAtt = std::make_unique<ButtonAttachment> (p.apvts, ParamIDs::mMono, monoToggle);
 
     addChildComponent (dynVelToggle);
     dynVelAtt = std::make_unique<ButtonAttachment> (p.apvts, ParamIDs::dynVel, dynVelToggle);
@@ -204,6 +293,27 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
         addChildComponent (k);
     addChildComponent (dynVelToggleChord);
     dynVelAttChord = std::make_unique<ButtonAttachment> (p.apvts, ParamIDs::dynVel, dynVelToggleChord);
+
+    listenButton.setClickingTogglesState (false);
+    listenButton.setTooltip ("Teach Vox2Midi your instrument: play single notes, one at a time, about half\n"
+                             "a second each. It learns how its overtones sound, so it can tell them apart\n"
+                             "from real chord notes. The last 5 notes are kept. Click again to stop.");
+    listenButton.onClick = [this]
+    {
+        const bool on = ! proc.chordListen.load();
+        proc.chordListen.store (on);
+        listenButton.setToggleState (on, juce::dontSendNotification);
+        listenButton.setButtonText (on ? "Stop" : "Listen");
+        setStatus (on ? "Listening: play single notes, one at a time (about half a second each)"
+                      : "Listen off: chords use what was learned");
+    };
+    forgetButton.setTooltip ("Forget the notes Listen learned");
+    forgetButton.onClick = [this] { proc.clearChordTimbre(); shownLearned = -1; setStatus ("Forgot the learned notes"); };
+    listenLabel.setFont (theme::font (12.0f));
+    listenLabel.setColour (juce::Label::textColourId, theme::dim);
+    listenLabel.setJustificationType (juce::Justification::topLeft);
+    for (juce::Component* c : { (juce::Component*) &listenButton, (juce::Component*) &forgetButton, (juce::Component*) &listenLabel })
+        addChildComponent (c);
 
     chordHint.setText ("Play chords on guitar or keys, or sing them with several voices. The notes you play "
                        "come out as MIDI, with the chord's name on top of the take. One voice alone is a melody: "
@@ -217,17 +327,17 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
     // Beat page ------------------------------------------------------------
     for (int i = 0; i < kNumDrumSlots; ++i)
     {
-        auto pad = std::make_unique<DrumPad> (i, p.apvts);
+        auto pad = std::make_unique<DrumPad> (i, p);
         pad->onTrain = [this] (int slot, bool start)
         {
             proc.trainSlot.store (start ? slot : -1);
-            setStatus (start ? "Training " + juce::String (drumSlotName (slot)) + ": make the sound 5-10 times, then click Stop"
+            setStatus (start ? "Training " + proc.getPadName (slot) + ": make the sound 5-10 times, then click Stop"
                              : "Training saved");
         };
         pad->onClear = [this] (int slot)
         {
             proc.clearTraining (slot);
-            setStatus ("Cleared " + juce::String (drumSlotName (slot)) + " examples");
+            setStatus ("Cleared " + proc.getPadName (slot) + " examples");
         };
         pad->onAny = [this] (int slot, bool on)
         {
@@ -237,12 +347,18 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
                 prm->setValueNotifyingHost (prm->convertTo0to1 ((float) (on ? slot + 1 : 0)));
                 prm->endChangeGesture();
             }
-            setStatus (on ? "Any sound now plays " + juce::String (drumSlotName (slot)) + "; the other pads stop listening (their loop notes still play)"
+            setStatus (on ? "Any sound now plays " + proc.getPadName (slot) + "; the other pads stop listening (their loop notes still play)"
                           : juce::String ("Any is off: every pad listens again"));
         };
+        pad->onStatus = [this] (const juce::String& s) { setStatus (s); };
         addChildComponent (*pad);
         pads.push_back (std::move (pad));
     }
+    prevSetButton.framed = nextSetButton.framed = false;
+    prevSetButton.onClick = [this] { proc.setPadSet ((proc.getPadSet() + 3) % 4); updatePadSet(); };
+    nextSetButton.onClick = [this] { proc.setPadSet ((proc.getPadSet() + 1) % 4); updatePadSet(); };
+    addChildComponent (prevSetButton);
+    addChildComponent (nextSetButton);
 
     sequencer.onStatus = [this] (const juce::String& s) { setStatus (s); };
     addChildComponent (sequencer);
@@ -259,7 +375,8 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
     addChildComponent (clearAllButton);
 
     beatHint.setText ("Works out of the box for kick / snare / hi-hat. For your own sounds, click Train on a pad, "
-                      "make the sound 5-10 times and click Stop. Train at least two pads to switch to your sounds.",
+                      "make the sound 5-10 times and click Stop. Train at least two pads to switch to your sounds. "
+                      "The arrows beside the pads show the other sets (16 pads); click a pad's name to rename it.",
                       juce::dontSendNotification);
     beatHint.setFont (theme::font (12.0f));
     beatHint.setColour (juce::Label::textColourId, theme::dim);
@@ -270,19 +387,30 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
     dynVelAttBeat = std::make_unique<ButtonAttachment> (p.apvts, ParamIDs::dynVel, dynVelToggleBeat);
 
     // Footer: audio file -> MIDI ---------------------------------------------
+    loadButton.setTooltip ("Load an audio file to turn into MIDI (you can listen to files before loading them)");
     loadButton.onClick = [this] { loadAudio(); };
     convertButton.onClick = [this] { convert(); };
     convertButton.setEnabled (false);
-    convertButton.setTooltip ("Turn the loaded file into MIDI with the current mode and settings");
+    convertButton.setTooltip ("Turn the loaded audio (the part between the handles) into MIDI with the current mode\n"
+                              "and settings. The notes are added to the take, where you can edit them.");
     saveButton.onClick = [this] { saveFile (convertedFile); };
     saveButton.setEnabled (false);
+
+    clipView.onReplace = [this] { loadAudio(); };
+    clipView.onClear = [this]
+    {
+        clipView.clear();
+        clipView.setVisible (false);
+        loadButton.setVisible (true);
+        convertButton.setEnabled (false);
+        setStatus ("Audio cleared");
+    };
+    clipView.onStatus = [this] (const juce::String& s) { setStatus (s); };
+    addChildComponent (clipView);
 
     dragTile.makeFile = [this] { return convertedFile; };
     dragTile.setText ("The converted MIDI shows up here", {}, false);
 
-    fileLabel.setText ("No audio file loaded", juce::dontSendNotification);
-    fileLabel.setFont (theme::font (13.0f));
-    fileLabel.setColour (juce::Label::textColourId, theme::dim);
     statusLabel.setFont (theme::font (12.0f));
     statusLabel.setColour (juce::Label::textColourId, theme::dim);
 
@@ -293,7 +421,7 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
     addAndMakeVisible (headAudio);
 
     for (juce::Component* c : { (juce::Component*) &loadButton, (juce::Component*) &convertButton, (juce::Component*) &saveButton,
-                                (juce::Component*) &fileLabel, (juce::Component*) &statusLabel, (juce::Component*) &dragTile })
+                                (juce::Component*) &statusLabel, (juce::Component*) &dragTile })
         addAndMakeVisible (c);
 
     if (proc.hasVirtualMidiOut())
@@ -303,7 +431,9 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
         setStatus ("To send MIDI to other apps, install loopMIDI (free) and restart Vox2Midi");
    #endif
     else
-        setStatus ("Ready");
+        setStatus ("Ready. Space = play / stop, T = tap tempo, Ctrl+Z = undo");
+
+    noKeyboardFocus (*this);
 
     // Resizable from the default size upwards. The corner handle covers hosts
     // that can't resize plugin windows themselves; the size is saved in the state.
@@ -320,13 +450,92 @@ Vox2MidiEditor::~Vox2MidiEditor()
 {
     stopTimer();
     proc.trainSlot.store (-1);
+    proc.chordListen.store (false);
+    proc.stopPreview();
     setLookAndFeel (nullptr);
+}
+
+void Vox2MidiEditor::parentHierarchyChanged()
+{
+    if (isShowing())
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<Vox2MidiEditor> (this)]
+        {
+            if (safe != nullptr && safe->isShowing() && ! safe->hasKeyboardFocus (true))
+                safe->grabKeyboardFocus();
+        });
+}
+
+void Vox2MidiEditor::mouseDown (const juce::MouseEvent&)
+{
+    grabKeyboardFocus();
+}
+
+bool Vox2MidiEditor::keyPressed (const juce::KeyPress& k)
+{
+    const auto mods = k.getModifiers();
+    if (k.getKeyCode() == juce::KeyPress::spaceKey && ! mods.isAnyModifierKeyDown())
+    {
+        toggleTransport();
+        return true;
+    }
+    if ((k.getTextCharacter() == 't' || k.getTextCharacter() == 'T') && ! mods.isCommandDown() && ! mods.isAltDown())
+    {
+        tempoBar.tap();
+        return true;
+    }
+    if (mods.isCommandDown() && (k.getKeyCode() == 'Z' || k.getKeyCode() == 'z'))
+    {
+        if (mods.isShiftDown()) redo(); else undo();
+        return true;
+    }
+    if (mods.isCommandDown() && (k.getKeyCode() == 'Y' || k.getKeyCode() == 'y'))
+    {
+        redo();
+        return true;
+    }
+    return false;
+}
+
+void Vox2MidiEditor::toggleTransport()
+{
+    if (proc.isHostControlled())
+    {
+        setStatus ("The DAW is in charge: the clock runs while the DAW plays");
+        return;
+    }
+    proc.setRunning (! proc.isRunning());
+}
+
+void Vox2MidiEditor::undo()
+{
+    if (takeView.undo()) setStatus ("Undone");
+    else setStatus ("Nothing to undo in the " + kindWord (shownMode) + " take");
+    updateTakeTools();
+}
+
+void Vox2MidiEditor::redo()
+{
+    if (takeView.redo()) setStatus ("Redone");
+    else setStatus ("Nothing to redo");
+    updateTakeTools();
 }
 
 void Vox2MidiEditor::setStatus (const juce::String& s, bool error)
 {
     statusLabel.setText (s, juce::dontSendNotification);
     statusLabel.setColour (juce::Label::textColourId, error ? theme::rec : theme::dim);
+}
+
+void Vox2MidiEditor::updatePadSet()
+{
+    const int set = proc.getPadSet();
+    const bool isBeat = shownMode == Mode::Beat;
+    for (auto& pad : pads)
+        pad->setVisible (isBeat && pad->getSlot() / kPadsPerSet == set);
+    prevSetButton.setTooltip ("Pads " + juce::String (((set + 3) % 4) * 4 + 1) + "-" + juce::String (((set + 3) % 4) * 4 + 4));
+    nextSetButton.setTooltip ("Pads " + juce::String (((set + 1) % 4) * 4 + 1) + "-" + juce::String (((set + 1) % 4) * 4 + 4));
+    resized();
+    repaint();
 }
 
 void Vox2MidiEditor::updateMode()
@@ -345,15 +554,24 @@ void Vox2MidiEditor::updateMode()
 
     for (juce::Component* c : { (juce::Component*) &mGate, (juce::Component*) &mConf, (juce::Component*) &mStability,
                                 (juce::Component*) &mRelease, (juce::Component*) &mOctave, (juce::Component*) &mBendRange,
-                                (juce::Component*) &bendToggle, (juce::Component*) &dynVelToggle, (juce::Component*) &velocityKnob })
+                                (juce::Component*) &bendToggle, (juce::Component*) &monoToggle, (juce::Component*) &dynVelToggle,
+                                (juce::Component*) &velocityKnob })
         c->setVisible (isMelody);
 
     for (juce::Component* c : { (juce::Component*) &cGate, (juce::Component*) &cMatch, (juce::Component*) &cStability,
                                 (juce::Component*) &cRelease, (juce::Component*) &cOctave, (juce::Component*) &velocityKnobChord,
-                                (juce::Component*) &dynVelToggleChord, (juce::Component*) &chordHint })
+                                (juce::Component*) &dynVelToggleChord, (juce::Component*) &chordHint, (juce::Component*) &listenButton,
+                                (juce::Component*) &forgetButton, (juce::Component*) &listenLabel })
         c->setVisible (isChord);
+    if (! isChord && proc.chordListen.load())
+    {
+        proc.chordListen.store (false);
+        listenButton.setToggleState (false, juce::dontSendNotification);
+        listenButton.setButtonText ("Listen");
+    }
 
-    for (auto& pad : pads) pad->setVisible (isBeat);
+    prevSetButton.setVisible (isBeat);
+    nextSetButton.setVisible (isBeat);
     sequencer.setVisible (isBeat);
     sequencer.setAccent (accent);
     for (juce::Component* c : { (juce::Component*) &bGate, (juce::Component*) &bSens, (juce::Component*) &bRetrigger,
@@ -371,6 +589,7 @@ void Vox2MidiEditor::updateMode()
     tempoBar.setAccent (accent);
     takeTile.setAccent (accent);
     dragTile.setAccent (accent);
+    clipView.setAccent (accent);
     convertButton.setButtonText (isMelody ? "Convert melody" : isChord ? "Convert chords" : "Convert beat");
 
     if (isBeat)
@@ -380,6 +599,7 @@ void Vox2MidiEditor::updateMode()
         proc.trainSlot.store (-1);
 
     shownTakeCount = -1;
+    updatePadSet();
     updateTakeTools();
     resized();
     repaint();
@@ -388,6 +608,10 @@ void Vox2MidiEditor::updateMode()
 
 void Vox2MidiEditor::updateTakeTools()
 {
+    const auto kind = (NoteKind) (int) shownMode;
+    undoButton.setEnabled (proc.getTake().canUndo (kind));
+    redoButton.setEnabled (proc.getTake().canRedo (kind));
+
     const int count = takeView.numNotes(), selected = takeView.numSelected();
     if (count == shownTakeCount && selected == shownTakeSelected)
         return;
@@ -400,11 +624,12 @@ void Vox2MidiEditor::updateTakeTools()
     if (count == 0)
         takeTile.setText ("Nothing played yet", {}, false);
     else if (selected > 0)
-        takeTile.setText ("Drag " + plural (selected) + " out", "the selection (Esc = whole take)", true);
+        takeTile.setText ("Drag " + plural (selected) + " out", "selected (Esc: all)", true);
     else
-        takeTile.setText ("Drag the take out", plural (count) + ", or select some first", true);
+        takeTile.setText ("Drag the take out", plural (count), true);
 
     clearTakeButton.setEnabled (count > 0);
+    cropButton.setEnabled (count > 0);
     saveTakeButton.setEnabled (count > 0);
 }
 
@@ -415,6 +640,7 @@ void Vox2MidiEditor::timerCallback()
 
     proc.drainTake();
     tempoBar.refresh();
+    clipView.tick();
 
     if (shownMode == Mode::Melody)
     {
@@ -426,8 +652,28 @@ void Vox2MidiEditor::timerCallback()
     else if (shownMode == Mode::Chord)
     {
         auto& c = proc.getChordEngine();
+        const bool listening = proc.chordListen.load();
+        const int heard = c.listenHeard.load();
         takeView.update (-1.0f, c.levelDb.load(), proc.getChordSettings().gateDb,
-                         chords::name (c.currentChord.load(), c.currentBass.load()));
+                         listening ? (heard >= 0 ? juce::MidiMessage::getMidiNoteName (heard, true, true, 3) : juce::String())
+                                   : chords::name (c.currentChord.load(), c.currentBass.load()));
+
+        const int learned = c.learnedCount.load();
+        if (learned != shownLearned)
+        {
+            const bool fresh = shownLearned >= 0 && learned > shownLearned;
+            shownLearned = learned;
+            const auto t = proc.copyChordTimbre();
+            juce::StringArray names;
+            for (int e = 0; e < t.count; ++e)
+                names.add (juce::MidiMessage::getMidiNoteName (t.notes[(size_t) ((t.next - t.count + e + 10) % ChordTimbreData::kMaxExamples)], true, true, 3));
+            listenLabel.setText (t.count == 0 ? juce::String ("Nothing learned yet: chords use a general guess of how overtones sound.")
+                                              : "Learned from " + juce::String (t.count) + " of 5 notes: " + names.joinIntoString (" "),
+                                 juce::dontSendNotification);
+            forgetButton.setEnabled (t.count > 0);
+            if (fresh && t.count > 0)
+                setStatus ("Learned " + names[names.size() - 1] + " (" + juce::String (t.count) + " of 5). Play the next note, or click Stop.");
+        }
     }
     else
     {
@@ -446,6 +692,7 @@ void Vox2MidiEditor::timerCallback()
                 seenHits[(size_t) i] = hits;
                 pad.flash (1.0f);
             }
+            if (! pad.isVisible()) continue;
             pad.tick();
             pad.setExampleCount (model.count[(size_t) i]);
             pad.setTraining (training == i);
@@ -461,6 +708,11 @@ void Vox2MidiEditor::timerCallback()
         setStatus (proc.getAutoSaveMessage());
     }
 
+    if (proc.getTake().getVersion() != shownTakeVersion)
+    {
+        shownTakeVersion = proc.getTake().getVersion();
+        shownTakeCount = -1;
+    }
     updateTakeTools();
 
     if (converting && convertProgress != nullptr)
@@ -475,51 +727,63 @@ void Vox2MidiEditor::clearTake()
     const int count = takeView.numNotes();
     if (count == 0)
         return;
-
-    const juce::String what = shownMode == Mode::Beat ? "beat" : shownMode == Mode::Chord ? "chord" : "melody";
-    juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::QuestionIcon, "Clear the " + what + " take?",
-                                        "All " + juce::String (count) + " notes of the " + what + " take will be removed. "
-                                        "This can't be undone.",
-                                        "Clear", "Cancel", this,
-                                        juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<Vox2MidiEditor> (this)] (int r)
-                                        {
-                                            if (safe == nullptr || r == 0) return;
-                                            safe->proc.getTake().clear ((NoteKind) (int) safe->shownMode);
-                                            safe->updateTakeTools();
-                                            safe->takeView.repaint();
-                                            safe->setStatus ("Take cleared");
-                                        }));
+    const auto kind = (NoteKind) (int) shownMode;
+    proc.getTake().checkpoint (kind);
+    proc.getTake().clear (kind);
+    takeView.clearTrace();
+    updateTakeTools();
+    takeView.repaint();
+    setStatus ("The " + kindWord (shownMode) + " take is cleared (" + juce::String (count) + (shownMode == Mode::Beat ? " hits" : " notes")
+               + "). Ctrl+Z brings it back.");
 }
 
 void Vox2MidiEditor::loadAudio()
 {
-    chooser = std::make_unique<juce::FileChooser> ("Choose an audio file to convert", juce::File(), supportedAudioWildcard());
+    filePreview = std::make_unique<AudioFilePreview> (proc);
+    chooser = std::make_unique<juce::FileChooser> ("Choose an audio file to convert", juce::File(), supportedAudioWildcard(), false);
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                           [this] (const juce::FileChooser& fc)
                           {
+                              proc.stopPreview();
                               const auto f = fc.getResult();
                               if (! f.existsAsFile())
                                   return;
-                              audioFile = f;
-                              fileLabel.setText (f.getFileName(), juce::dontSendNotification);
-                              fileLabel.setColour (juce::Label::textColourId, theme::text);
+                              double rate = 44100.0;
+                              auto buf = readAudioFile (f, rate);
+                              if (buf == nullptr)
+                              {
+                                  setStatus ("Couldn't open " + f.getFileName(), true);
+                                  return;
+                              }
+                              clipView.setAudio (f, buf, rate);
+                              clipView.setVisible (true);
+                              loadButton.setVisible (false);
                               convertButton.setEnabled (true);
-                              setStatus ("Loaded. Pick Melody, Chord or Beat, then Convert.");
-                          });
+                              resized();
+                              setStatus ("Loaded. Click the waveform to listen, drag its ends to trim, then Convert.");
+                          },
+                          filePreview.get());
 }
 
 void Vox2MidiEditor::convert()
 {
-    if (converting || ! audioFile.existsAsFile())
+    if (converting || ! clipView.hasAudio())
         return;
 
     ConversionRequest req;
-    req.audioFile = audioFile;
+    req.audioFile = clipView.getFile();
+    req.audio = clipView.getAudio();
+    req.audioRate = clipView.getRate();
+    req.from = clipView.getFrom();
+    req.to = clipView.getTo();
+    req.gain = clipView.getGain();
     req.kind = (NoteKind) (int) proc.getMode();
     req.melody = proc.getMelodySettings();
     req.chord = proc.getChordSettings();
     req.beat = proc.getBeatSettings();
+    req.beat.anySlot = -1;
     req.drumModel = proc.copyDrumModel();
+    req.chordTimbre = proc.copyChordTimbre();
     req.bpm = proc.getBpm();
 
     converting = true;
@@ -528,20 +792,42 @@ void Vox2MidiEditor::convert()
 
     juce::Thread::launch ([req, progress = convertProgress, safe = juce::Component::SafePointer<Vox2MidiEditor> (this)]
     {
-        auto result = convertAudioFile (req, progress.get());
-        juce::MessageManager::callAsync ([result, safe]
+        auto result = std::make_shared<ConversionResult> (convertAudioFile (req, progress.get()));
+        juce::MessageManager::callAsync ([result, safe, kind = req.kind]
         {
             if (safe == nullptr)
                 return;
-            safe->converting = false;
-            safe->convertButton.setEnabled (true);
-            if (result.ok)
+            auto& ed = *safe;
+            ed.converting = false;
+            ed.convertButton.setEnabled (true);
+            if (! result->ok)
             {
-                safe->convertedFile = result.midiFile;
-                safe->dragTile.setText ("Drag the converted MIDI out", result.midiFile.getFileName(), true);
-                safe->saveButton.setEnabled (true);
+                ed.setStatus (result->message, true);
+                return;
             }
-            safe->setStatus (result.message, ! result.ok);
+            ed.convertedFile = result->midiFile;
+            ed.dragTile.setText ("Drag the converted MIDI out", result->midiFile.getFileName(), true);
+            ed.saveButton.setEnabled (true);
+
+            // Into the take, after everything else (on a bar line), so it can be edited.
+            auto& take = ed.proc.getTake();
+            double last = ed.proc.getResumeBeat();
+            for (auto& n : take.notes())
+                if (n.kind == kind) last = std::max (last, n.isHeld() ? n.start : n.end);
+            const double at = std::ceil (last / 4.0 - 1.0e-9) * 4.0;
+            double length = 0.0;
+            auto notes = result->notes;
+            for (auto& n : notes) { n.start += at; n.end += at; n.selected = false; length = std::max (length, n.end - at); }
+            auto marks = result->marks;
+            for (auto& m : marks) m.beat += at;
+            auto bends = result->bends;
+            for (auto& b : bends) b.beat += at;
+            take.checkpoint (kind);
+            take.insert (notes, marks, bends);
+            if (ed.shownMode == (Mode) (int) kind)
+                ed.takeView.showRange (at, at + std::max (4.0, std::ceil (length / 4.0) * 4.0));
+            ed.updateTakeTools();
+            ed.setStatus (result->message + ", added to the take (bar " + juce::String ((int) (at / 4.0) + 1) + "). Ctrl+Z takes it out again.");
         });
     });
 }
@@ -574,7 +860,7 @@ void Vox2MidiEditor::saveFile (const juce::File& src)
 // ---------------------------------------------------------------------------
 namespace
 {
-constexpr int kHeaderH = 64, kStripH = 46, kFooterH = 114;
+constexpr int kHeaderH = 64, kStripH = 46, kFooterH = 150;
 }
 
 void Vox2MidiEditor::paint (juce::Graphics& g)
@@ -605,9 +891,21 @@ void Vox2MidiEditor::paint (juce::Graphics& g)
     g.drawText (shownMode == Mode::Melody ? "MELODY SETTINGS" : shownMode == Mode::Chord ? "CHORD SETTINGS" : "BEAT SETTINGS",
                 side.reduced (16, 10).removeFromTop (16), juce::Justification::centredLeft);
 
-    // "TAKE" caption in front of the take tools
-    const auto take = juce::Rectangle<int> (clearTakeButton.getX() - 48, strip.getY(), 44, strip.getHeight());
-    g.drawText ("TAKE", take, juce::Justification::centredRight);
+    // A divider between the tempo and the take's tools
+    g.setColour (theme::line);
+    g.fillRect (undoButton.getX() - 8, strip.getY() + 10, 1, strip.getHeight() - 20);
+
+    // Which pad set is shown
+    if (shownMode == Mode::Beat && ! padArea.isEmpty())
+    {
+        const int set = proc.getPadSet();
+        for (int i = 0; i < 4; ++i)
+        {
+            const float cx = (float) padArea.getCentreX() + ((float) i - 1.5f) * 10.0f;
+            g.setColour (i == set ? accent : theme::line.brighter (0.2f));
+            g.fillEllipse (cx - 2.5f, (float) padArea.getBottom() + 3.0f, 5.0f, 5.0f);
+        }
+    }
 }
 
 int Vox2MidiEditor::sidePanelWidth() const
@@ -641,15 +939,20 @@ void Vox2MidiEditor::resized()
 
     // Tempo strip: tempo on the left, the take's tools on the right
     auto strip = r.removeFromTop (kStripH).reduced (16, 0).withTrimmedBottom (6).reduced (14, 5);
-    auto tools = strip.removeFromRight (juce::jlimit (330, 520, strip.getWidth() - 530));
+    auto tools = strip.removeFromRight (juce::jlimit (420, 620, strip.getWidth() - 500));
     takeLimitBox.setBounds (tools.removeFromRight (74).reduced (0, 2));
     tools.removeFromRight (6);
-    saveTakeButton.setBounds (tools.removeFromRight (96));
+    saveTakeButton.setBounds (tools.removeFromRight (66));
     tools.removeFromRight (6);
-    clearTakeButton.setBounds (tools.removeFromLeft (60));
-    tools.removeFromLeft (6);
+    auto place = [&tools] (juce::Component& c, int w) { c.setBounds (tools.removeFromLeft (w)); tools.removeFromLeft (4); };
+    place (undoButton, 30);
+    place (redoButton, 30);
+    place (snapButton, 54);
+    place (cropButton, 50);
+    place (clearTakeButton, 52);
+    tools.removeFromLeft (2);
     takeTile.setBounds (tools);
-    tempoBar.setBounds (strip.withWidth (std::min (strip.getWidth(), 530)));
+    tempoBar.setBounds (strip.withWidth (std::min (strip.getWidth(), 500)));
 
     auto body = r.reduced (16, 0);
     auto footer = body.removeFromBottom (kFooterH).reduced (0, 10);
@@ -657,19 +960,29 @@ void Vox2MidiEditor::resized()
     auto main = body;
 
     // ---- Main area
+    padArea = {};
     if (shownMode == Mode::Beat)
     {
         auto area = main;
         const int gap = 10;
-        auto padArea = area.removeFromTop (juce::jlimit (170, 300, area.getHeight() * 38 / 100));
-        area.removeFromTop (gap);
+        auto pads4 = area.removeFromTop (juce::jlimit (170, 300, area.getHeight() * 38 / 100));
+        area.removeFromTop (gap + 4);
         sequencer.setBounds (area.removeFromTop (juce::jlimit (130, 240, area.getHeight() * 45 / 100)));
         area.removeFromTop (gap);
         takeView.setBounds (area);
 
+        // Set arrows on the sides, between the upper and lower pads
+        auto left = pads4.removeFromLeft (18), right = pads4.removeFromRight (18);
+        prevSetButton.setBounds (left.withSizeKeepingCentre (18, 32));
+        nextSetButton.setBounds (right.withSizeKeepingCentre (18, 32));
+        padArea = pads4.reduced (2, 0);
+
         const int pw = (padArea.getWidth() - gap) / 2, ph = (padArea.getHeight() - gap) / 2;
-        for (int i = 0; i < kNumDrumSlots; ++i)
-            pads[(size_t) i]->setBounds (padArea.getX() + (i % 2) * (pw + gap), padArea.getY() + (i / 2) * (ph + gap), pw, ph);
+        for (auto& pad : pads)
+        {
+            const int i = pad->getSlot() % kPadsPerSet;
+            pad->setBounds (padArea.getX() + (i % 2) * (pw + gap), padArea.getY() + (i / 2) * (ph + gap), pw, ph);
+        }
     }
     else
         takeView.setBounds (main);
@@ -693,9 +1006,11 @@ void Vox2MidiEditor::resized()
         a.removeFromTop (6);
         auto toggles = a.removeFromTop (knobH);
         auto tcol = toggles.removeFromLeft (toggles.getWidth() * 2 / 3);
-        dynVelToggle.setBounds (tcol.removeFromTop (28));
-        tcol.removeFromTop (6);
-        bendToggle.setBounds (tcol.removeFromTop (28));
+        dynVelToggle.setBounds (tcol.removeFromTop (26));
+        tcol.removeFromTop (4);
+        monoToggle.setBounds (tcol.removeFromTop (26));
+        tcol.removeFromTop (4);
+        bendToggle.setBounds (tcol.removeFromTop (26));
         mBendRange.setBounds (toggles);
     }
     {   // Chord
@@ -703,8 +1018,15 @@ void Vox2MidiEditor::resized()
         rowOf (a, { &cGate, &cMatch, &cStability });
         rowOf (a, { &cRelease, &cOctave, &velocityKnobChord });
         a.removeFromTop (6);
-        dynVelToggleChord.setBounds (a.removeFromTop (28));
-        a.removeFromTop (12);
+        dynVelToggleChord.setBounds (a.removeFromTop (26));
+        a.removeFromTop (10);
+        auto lrow = a.removeFromTop (28);
+        listenButton.setBounds (lrow.removeFromLeft (80));
+        lrow.removeFromLeft (6);
+        forgetButton.setBounds (lrow.removeFromLeft (70));
+        a.removeFromTop (6);
+        listenLabel.setBounds (a.removeFromTop (34));
+        a.removeFromTop (6);
         chordHint.setBounds (a);
     }
     {   // Beat
@@ -723,17 +1045,19 @@ void Vox2MidiEditor::resized()
     statusLabel.setBounds (f.removeFromBottom (20).withTrimmedLeft (-4));
     f.removeFromBottom (2);
     headAudio.setBounds (f.removeFromTop (16));
-    f = f.withSizeKeepingCentre (f.getWidth(), 38);
+    f.removeFromTop (2);
 
-    loadButton.setBounds (f.removeFromLeft (116));
-    f.removeFromLeft (8);
-    saveButton.setBounds (f.removeFromRight (96));
-    f.removeFromRight (6);
-    dragTile.setBounds (f.removeFromRight (juce::jlimit (200, 340, f.getWidth() / 2)));
-    f.removeFromRight (12);
-    convertButton.setBounds (f.removeFromRight (132));
-    f.removeFromRight (6);
-    fileLabel.setBounds (f);
+    // The waveform (or the Load button) in the bottom-left corner
+    auto clipArea = f.removeFromLeft (juce::jlimit (260, 560, f.getWidth() * 45 / 100));
+    clipView.setBounds (clipArea);
+    loadButton.setBounds (clipArea.removeFromLeft (130).withSizeKeepingCentre (130, 36));
+    f.removeFromLeft (12);
+    auto row = f.withSizeKeepingCentre (f.getWidth(), 38);
+    convertButton.setBounds (row.removeFromLeft (132));
+    row.removeFromLeft (12);
+    saveButton.setBounds (row.removeFromRight (96));
+    row.removeFromRight (6);
+    dragTile.setBounds (row);
 }
 
 } // namespace v2m

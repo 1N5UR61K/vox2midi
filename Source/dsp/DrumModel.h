@@ -4,11 +4,14 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <cstdint>
 
 namespace v2m
 {
 
-constexpr int kNumDrumSlots   = 4;   // Kick, Snare, Hi-Hat, Perc
+constexpr int kNumDrumSlots   = 16;  // 4 sets of 4 pads
+constexpr int kPadsPerSet     = 4;
+constexpr uint32_t kAllPads   = (1u << kNumDrumSlots) - 1;
 // 8 band ratios + centroid + flatness + zero-crossing rate
 // + low-end share of the attack and of the body + decay
 constexpr int kFeatureDim     = 14;
@@ -18,7 +21,10 @@ using DrumFeature = std::array<float, kFeatureDim>;
 
 inline const char* drumSlotName (int slot)
 {
-    static const char* names[] { "Kick", "Snare", "Hi-Hat", "Perc" };
+    static const char* names[] { "Kick", "Snare", "Hi-Hat", "Perc",
+                                 "Clap", "Snare 2", "Hi-Hat 2", "Perc 2",
+                                 "User", "User", "User", "User",
+                                 "User", "User", "User", "User" };
     return names[juce::jlimit (0, kNumDrumSlots - 1, slot)];
 }
 
@@ -126,8 +132,9 @@ struct DrumModelData
     // that slot's 3 closest examples, so a single stray training example
     // (a double trigger, a wrong sound) can't pull hits into its slot.
     // Returns -1 when fewer than two slots are trained (then the built-in
-    // heuristic is used instead).
-    int classify (const DrumFeature& f) const
+    // heuristic is used instead). Only pads in `enabled` (a bit per pad) can
+    // win: a pad whose input is off passes the hit to the next closest one.
+    int classify (const DrumFeature& f, uint32_t enabled = kAllPads) const
     {
         if (numTrainedSlots() < 2)
             return -1;
@@ -139,7 +146,7 @@ struct DrumModelData
         for (int s = 0; s < kNumDrumSlots; ++s)
         {
             const int n = count[(size_t) s];
-            if (n == 0)
+            if (n == 0 || (enabled & (1u << s)) == 0)
                 continue;
 
             constexpr int kNeighbours = 3;

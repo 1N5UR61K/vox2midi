@@ -46,6 +46,8 @@ namespace ParamIDs
     inline constexpr const char* bLength    = "bLength";
     inline constexpr const char* bChannel   = "bChannel";
     inline juce::String bNote (int slot) { return "bNote" + juce::String (slot); }
+    inline juce::String bIn (int slot)   { return "bIn" + juce::String (slot); }   // pad input on/off
+    inline constexpr const char* mMono      = "mMono";
 
     inline constexpr const char* bpm        = "bpm";
     inline constexpr const char* sync       = "sync";
@@ -111,6 +113,26 @@ public:
 
     std::atomic<int> trainSlot { -1 };
 
+    // Pads: names (click to rename) and which set of 4 is shown. Kept in the state.
+    juce::String getPadName (int slot) const;
+    void setPadName (int slot, const juce::String&);
+    int getPadSet() const;
+    void setPadSet (int);
+    bool isPadInputOn (int slot) const;
+    void setPadInputOn (int slot, bool);
+
+    // Chord mode's Listen: learns the instrument from single notes.
+    std::atomic<bool> chordListen { false };
+    ChordTimbreData copyChordTimbre();
+    void clearChordTimbre();
+
+    // ---- Audio file preview (the file browser and the waveform) --------------
+    void startPreview (std::shared_ptr<const juce::AudioBuffer<float>>, double fileRate,
+                       juce::int64 from, juce::int64 to, float gain);
+    void stopPreview();
+    bool isPreviewing() const { return previewOn.load(); }
+    double getPreviewPosition() const { return previewPos.load(); }   // in file samples
+
     // ---- Tempo ---------------------------------------------------------------
     double getBpm() const { return effectiveBpm.load(); }   // the tempo in use (host's when synced)
     bool isSyncedToHost() const { return syncedToHost.load(); }
@@ -143,9 +165,14 @@ public:
     int getAutoSaveCount() const { return autoSaveCount; }
     juce::String getAutoSaveMessage() const { return autoSaveMessage; }
 
+    // Where recording goes on after an edit like Crop: the next bar line while
+    // running, else where Play will start.
+    double getResumeBeat() const;
+
     // ---- Beat loop ---------------------------------------------------------------
     void copyPattern (SeqPattern& dest);       // message thread: what to draw
     void eraseLoop() { seqClearRequest.store (true); }
+    bool isRefreshActive() const { return refreshActive.load(); }   // Refresh waits for the top of the loop
 
     bool hasVirtualMidiOut() const { return virtualOut != nullptr || winVirtualOut != nullptr; }
 
@@ -158,7 +185,8 @@ private:
     void renderClick (juce::AudioBuffer<float>&, double blockStartBeat, double beatsPerSample);
     void pushTakeEvents (const juce::MidiBuffer&, Mode, const BeatSettings&, double blockStartBeat, double beatsPerSample);
     void pushTakeEvent (const TakeEvent&);
-    void recordHits (const juce::MidiBuffer& chunk, const BeatSettings&, double chunkStartBeat, double beatsPerSample);
+    void recordHits (const BeatSettings&, double chunkStartBeat, double beatsPerSample);
+    void renderPreview (juce::AudioBuffer<float>&);
     void runLoop (juce::MidiBuffer&, int numSamples, const BeatSettings&, double blockStartBeat, double beatsPerSample);
     void flushLoopNotes (juce::MidiBuffer&, int numSamples, bool all);
     void checkTakeLimit();
@@ -168,6 +196,7 @@ private:
     ChordEngine chord;
     BeatEngine beat;
     DrumModel drumModel;
+    ChordTimbre chordTimbre;
     WoodClick click;
 
     juce::AudioBuffer<float> mono;
@@ -191,12 +220,22 @@ private:
 
     // Beat loop (audio thread), and the copy the UI draws
     LoopSequencer loop;
-    std::atomic<bool> seqClearRequest { false };
+    std::atomic<bool> seqClearRequest { false }, refreshActive { false };
     struct LoopOff { juce::int64 time; int note, channel; };
     std::array<LoopOff, 128> loopOffs {};
     int numLoopOffs = 0;
+    double loopBlockStart = 0.0, loopBeatsPerSample = 0.0;
     juce::SpinLock patternLock;
     SeqPattern patternCopy;
+
+    // Preview
+    juce::SpinLock previewLock;
+    std::shared_ptr<const juce::AudioBuffer<float>> previewBuf;
+    double previewRate = 44100.0;
+    juce::int64 previewFrom = 0, previewTo = 0;
+    float previewGain = 1.0f;
+    std::atomic<bool> previewOn { false };
+    std::atomic<double> previewPos { 0.0 };
 
     std::unique_ptr<juce::MidiOutput> virtualOut;
     std::unique_ptr<WinVirtualMidiPort> winVirtualOut;

@@ -16,12 +16,13 @@ struct BeatSettings
     float sensitivity     = 0.5f;   // 0..1, higher = more hits
     float retriggerMs     = 60.0f;  // minimum gap between hits
     float noteLengthMs    = 80.0f;
-    std::array<int, kNumDrumSlots> notes { 36, 38, 42, 39 }; // GM kick, snare, closed hat, clap
+    std::array<int, kNumDrumSlots> notes { 36, 38, 42, 37, 39, 40, 46, 45, 48, 50, 47, 41, 49, 51, 54, 56 }; // GM drums
     bool  dynamicVelocity = true;
     int   fixedVelocity   = 100;
     int   channel         = 10;
     int   trainSlot       = -1;     // >= 0 while the user is training a slot
     int   anySlot         = -1;     // >= 0: every hit goes to this pad (the others stop listening)
+    uint32_t enabled      = kAllPads; // pads whose input is on (a bit per pad)
 };
 
 // Percussive audio -> drum hits. Spectral-flux onset detection, then a short
@@ -59,6 +60,7 @@ public:
         prevLog.assign ((size_t) fftSize / 2 + 1, 0.0f);
 
         histLen = std::max (8, (int) std::lround (0.25 * sr / hop));
+        onsetOffset = hop / 2;   // measured: the transient sits about half a hop after pendingStart
         odfHist.assign ((size_t) histLen, 0.0f);
 
         reset();
@@ -88,8 +90,16 @@ public:
         pending = false;
     }
 
+    // A hit found during the last process() call. `onset` is where the sound
+    // started, in samples from the start of that call (it can be negative: the
+    // hit is only sent once enough of it has been heard to tell what it is).
+    struct Hit { int samplePos; int onset; int slot; int velocity; };
+    int getNumHits() const { return numHits; }
+    const Hit& getHit (int i) const { return hits[(size_t) i]; }
+
     void process (const float* x, int numSamples, juce::MidiBuffer& out, const BeatSettings& s)
     {
+        numHits = 0;
         for (int i = 0; i < numSamples; ++i)
         {
             ring[(size_t) (writePos & ringMask)] = x[i];
@@ -315,6 +325,20 @@ private:
         if (slot < 0)
             slot = heuristicSlot (feature, lowR, highR, centroid);
 
+        // A pad whose input is off doesn't take hits: the built-in guess goes
+        // to the next likely pad (kick <-> snare <-> hat), else it's dropped.
+        if (s.trainSlot < 0 && s.anySlot < 0 && (s.enabled & (1u << slot)) == 0)
+        {
+            static constexpr int alternatives[3][2] { { 1, 2 }, { 0, 2 }, { 1, 0 } };
+            int next = -1;
+            if (slot < 3)
+                for (int a : alternatives[slot])
+                    if (next < 0 && (s.enabled & (1u << a)) != 0) next = a;
+            if (next < 0)
+                return;
+            slot = next;
+        }
+
         const int note = juce::jlimit (0, 127, s.notes[(size_t) slot]);
         const int velocity = s.dynamicVelocity
             ? juce::jlimit (1, 127, (int) juce::jmap (juce::Decibels::gainToDecibels (peak, -100.0f), s.gateDb, -3.0f, 30.0f, 127.0f))
@@ -340,6 +364,9 @@ private:
             pendingOffs[(size_t) numPendingOffs++] = { now + std::max<juce::int64> (1, (juce::int64) (s.noteLengthMs * 0.001 * sr)), note, s.channel };
         else
             out.addEvent (juce::MidiMessage::noteOff (s.channel, note), samplePos);
+
+        if (numHits < (int) hits.size())
+            hits[(size_t) numHits++] = { samplePos, samplePos - (int) (writePos - (pendingStart + onsetOffset)), slot, velocity };
 
         lastSlot.store (slot);
         hitCounter[(size_t) slot].fetch_add (1);
@@ -374,6 +401,9 @@ private:
 
     std::array<PendingOff, 32> pendingOffs {};
     int numPendingOffs = 0;
+    std::array<Hit, 32> hits {};
+    int numHits = 0;
+    int onsetOffset = 0;   // samples from pendingStart to where the sound really starts
 };
 
 } // namespace v2m
