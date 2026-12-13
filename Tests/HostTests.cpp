@@ -271,40 +271,69 @@ void testVst3 (const juce::String& path)
         runThroughPlugin (*plugin, std::vector<float> ((size_t) sr / 2, 0.0f), channel); // back to beat mode
     }
 
-    // Metronome: with the input muted, the output is only the click, once per
-    // beat at the tempo (100 BPM = every 0.6 s), with no host to follow.
+    // Metronome and transport. The DAW's transport is in charge: stopped =
+    // the clock stands still and there's no click; playing at 100 BPM = a
+    // click every 0.6 s. (Input muted, so the output is only the click.)
     {
+        struct TestPlayHead : juce::AudioPlayHead
+        {
+            bool playing = false;
+            double ppq = 0.0;
+            juce::Optional<PositionInfo> getPosition() const override
+            {
+                PositionInfo info;
+                info.setBpm (100.0);
+                info.setIsPlaying (playing);
+                info.setPpqPosition (ppq);
+                info.setTimeSignature (juce::AudioPlayHead::TimeSignature {});
+                return info;
+            }
+        } head;
+        plugin->setPlayHead (&head);
+
         setParamByName (*plugin, "Audio Pass-Through", 0.0f);
         setParamByName (*plugin, "Click", 1.0f);
-        setParamByName (*plugin, "Tempo", (100.0f - 20.0f) / 280.0f);
         const int block = 480;
         juce::AudioBuffer<float> buf (2, block);
         juce::MidiBuffer midi;
-        std::vector<double> onsets;
-        bool loud = false;
-        for (int b = 0; b < (int) (sr * 3.0) / block; ++b)
+
+        auto clicks = [&] (double seconds)
         {
-            buf.clear();
-            midi.clear();
-            plugin->processBlock (buf, midi);
-            for (int i = 0; i < block; ++i)
+            std::vector<double> onsets;
+            bool loud = false;
+            for (int b = 0; b < (int) (sr * seconds) / block; ++b)
             {
-                const bool now = std::abs (buf.getSample (0, i)) > 0.02f;
-                if (now && ! loud) onsets.push_back ((b * block + i) / sr);
-                if (now) loud = true;
-                else if (loud && i % 64 == 0 && buf.getMagnitude (0, i, std::min (64, block - i)) < 0.001f) loud = false;
+                buf.clear();
+                midi.clear();
+                plugin->processBlock (buf, midi);
+                if (head.playing) head.ppq += block / sr * 100.0 / 60.0;
+                for (int i = 0; i < block; ++i)
+                {
+                    const bool now = std::abs (buf.getSample (0, i)) > 0.02f;
+                    if (now && ! loud) onsets.push_back ((b * block + i) / sr);
+                    if (now) loud = true;
+                    else if (loud && i % 64 == 0 && buf.getMagnitude (0, i, std::min (64, block - i)) < 0.001f) loud = false;
+                }
             }
-        }
+            return onsets;
+        };
+
+        const auto stopped = clicks (1.5);
+        check (stopped.empty(), "DAW stopped: no click (" + juce::String ((int) stopped.size()) + ")");
+
+        head.playing = true;
+        const auto onsets = clicks (3.0);
         bool even = onsets.size() >= 4;
         for (size_t i = 1; i < onsets.size(); ++i)
             even = even && std::abs ((onsets[i] - onsets[i - 1]) - 0.6) < 0.01;
         juce::String got;
         for (auto t : onsets) got << juce::String (t, 3) << " ";
-        check (even, "click every 0.6 s at 100 BPM: " + got);
+        check (even, "DAW playing at 100 BPM: click every 0.6 s: " + got);
+
+        plugin->setPlayHead (nullptr);
         setParamByName (*plugin, "Click", 0.0f);
         setParamByName (*plugin, "Audio Pass-Through", 1.0f);
     }
-
     // State round trip keeps the mode
     juce::MemoryBlock state;
     plugin->getStateInformation (state);

@@ -128,4 +128,13 @@ if(VOX2MIDI_BUILD_TESTS)
     target_link_libraries(Vox2MidiHostTests
         PRIVATE juce::juce_audio_utils juce::juce_dsp
         PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+    # The real processor + editor, driven with test audio (links the plugin's shared code)
+    if(NOT VOX2MIDI_TESTS_ONLY)
+        juce_add_console_app(Vox2MidiUiTests PRODUCT_NAME "Vox2MidiUiTests")
+        target_sources(Vox2MidiUiTests PRIVATE Tests/UiTests.cpp)
+        target_include_directories(Vox2MidiUiTests PRIVATE Source Tests $<TARGET_PROPERTY:Vox2Midi,INCLUDE_DIRECTORIES>)
+        target_compile_definitions(Vox2MidiUiTests PRIVATE $<TARGET_PROPERTY:Vox2Midi,COMPILE_DEFINITIONS>)
+        target_link_libraries(Vox2MidiUiTests PRIVATE Vox2Midi)
+    endif()
 endif()

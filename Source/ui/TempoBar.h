@@ -36,7 +36,22 @@ private:
     bool locked = false;
 };
 
-// Tempo section: BPM (or the DAW's, when synced), Tap, Click (metronome),
+// Play / Stop for the clock. Draws a triangle (stopped: click to play) or a
+// square (running: click to stop).
+class TransportButton : public juce::Button
+{
+public:
+    TransportButton() : juce::Button ("Play") {}
+    void setState (bool isRunning, bool hostInCharge);
+    void setAccent (juce::Colour c) { accent = c; repaint(); }
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+
+private:
+    bool runningNow = false, host = true;   // set on the first refresh
+    juce::Colour accent;
+};
+
+// Tempo section: Play/Stop, BPM (or the DAW's, when synced), Tap, Click (metronome),
 // Sync, and Quantize with its grid.
 class TempoBar : public juce::Component
 {
@@ -55,6 +70,7 @@ private:
     void tap();
 
     Vox2MidiProcessor& proc;
+    TransportButton transport;
     BpmBox bpmBox;
     juce::TextButton tapButton { "Tap" }, clickButton { "Click" }, syncButton { "Sync" }, quantizeButton { "Quantize" };
     juce::ComboBox gridBox;

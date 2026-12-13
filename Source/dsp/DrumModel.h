@@ -79,6 +79,46 @@ struct DrumModelData
             const float var = dof > 0 ? sumSq[(size_t) k] / (float) dof : 0.04f;
             scale[(size_t) k] = std::sqrt (var + 0.05f * 0.05f);
         }
+
+        // Discriminative weighting: a feature whose slot averages lie far
+        // apart (compared with how much it wobbles within each slot) tells the
+        // user's sounds apart, so it counts more; one that is about the same
+        // for every slot (e.g. a breath puff that comes with every sound) is
+        // mostly noise and counts less. Shrinking the scale = more weight.
+        std::array<DrumFeature, kNumDrumSlots> means {};
+        int trained = 0;
+        DrumFeature grand {};
+        for (int s = 0; s < kNumDrumSlots; ++s)
+        {
+            const int n = count[(size_t) s];
+            if (n == 0) continue;
+            ++trained;
+            for (int e = 0; e < n; ++e)
+                for (int k = 0; k < kFeatureDim; ++k)
+                    means[(size_t) s][(size_t) k] += examples[(size_t) s][(size_t) e][(size_t) k] / (float) n;
+            for (int k = 0; k < kFeatureDim; ++k)
+                grand[(size_t) k] += means[(size_t) s][(size_t) k];
+        }
+        if (trained >= 2 && dof > 0)
+        {
+            DrumFeature fisher {};
+            float meanFisher = 0.0f;
+            for (int k = 0; k < kFeatureDim; ++k)
+            {
+                const float g = grand[(size_t) k] / (float) trained;
+                float between = 0.0f;
+                for (int s = 0; s < kNumDrumSlots; ++s)
+                    if (count[(size_t) s] > 0)
+                        between += juce::square (means[(size_t) s][(size_t) k] - g) / (float) (trained - 1);
+                fisher[(size_t) k] = between / juce::square (scale[(size_t) k]);
+                meanFisher += fisher[(size_t) k] / (float) kFeatureDim;
+            }
+            for (int k = 0; k < kFeatureDim; ++k)
+            {
+                const float w = juce::jlimit (0.25f, 4.0f, std::sqrt (fisher[(size_t) k] / (meanFisher + 1.0e-9f)));
+                scale[(size_t) k] /= std::sqrt (w);
+            }
+        }
         return scale;
     }
 

@@ -20,6 +20,9 @@ void Take::apply (const TakeEvent& e)
         if (list.size() >= kMaxNotes)
             list.erase (list.begin(), list.begin() + (std::ptrdiff_t) (kMaxNotes / 10));
 
+        if (origin < 0.0)
+            origin = e.beat;
+
         TakeNote n;
         n.start = e.beat;
         n.note = e.note;
@@ -46,6 +49,7 @@ void Take::clear()
 {
     list.clear();
     marks.clear();
+    origin = -1.0;
     ++version;
 }
 
@@ -55,7 +59,44 @@ void Take::clear (NoteKind kind)
                 list.end());
     if (kind == NoteKind::Chord)
         marks.clear();
+    if (list.empty())
+        origin = -1.0;
     ++version;
+}
+
+Take Take::splitBefore (double cut)
+{
+    Take before;
+    std::vector<TakeNote> after;
+    for (auto& n : list)
+    {
+        if (n.start < cut)
+        {
+            auto copy = n;
+            if (copy.isHeld()) copy.end = std::max (cut, copy.start);
+            copy.selected = false;
+            before.list.push_back (copy);
+        }
+        else
+            after.push_back (n);
+    }
+
+    std::vector<ChordMark> marksAfter;
+    const ChordMark* lastBefore = nullptr;
+    for (auto& m : marks)
+    {
+        if (m.beat < cut) { before.marks.push_back (m); lastBefore = &m; }
+        else marksAfter.push_back (m);
+    }
+    if (lastBefore != nullptr && lastBefore->chord >= 0 && (marksAfter.empty() || marksAfter.front().beat > cut))
+        marksAfter.insert (marksAfter.begin(), { cut, lastBefore->chord, lastBefore->bassPc });   // the chord carries on
+
+    before.origin = origin;
+    list = std::move (after);
+    marks = std::move (marksAfter);
+    origin = list.empty() ? -1.0 : cut;
+    ++version;
+    return before;
 }
 
 int Take::count (NoteKind kind, bool selectedOnly) const
@@ -140,14 +181,14 @@ juce::MidiMessageSequence Take::toSequence (NoteKind kind, bool selectedOnly, co
         last[key] = i;
     }
 
-    const double origin = std::floor (notesOut.front().start / 4.0) * 4.0;
+    const double barZero = std::floor (notesOut.front().start / 4.0) * 4.0;
     double lastBeat = 0.0;
     for (size_t i = 0; i < notesOut.size(); ++i)
     {
         if (! keep[i]) continue;
         const auto& p = notesOut[i];
-        seq.addEvent (juce::MidiMessage::noteOn (p.channel, p.note, (juce::uint8) juce::jlimit (1, 127, p.velocity)), p.start - origin);
-        seq.addEvent (juce::MidiMessage::noteOff (p.channel, p.note), p.end - origin);
+        seq.addEvent (juce::MidiMessage::noteOn (p.channel, p.note, (juce::uint8) juce::jlimit (1, 127, p.velocity)), p.start - barZero);
+        seq.addEvent (juce::MidiMessage::noteOff (p.channel, p.note), p.end - barZero);
         lastBeat = std::max (lastBeat, p.end);
     }
 
@@ -156,7 +197,7 @@ juce::MidiMessageSequence Take::toSequence (NoteKind kind, bool selectedOnly, co
         const double first = notesOut.front().start;
         for (auto& m : marks)
             if (m.chord >= 0 && q.snap (m.beat) >= first - 1.0e-6 && q.snap (m.beat) <= lastBeat)
-                seq.addEvent (juce::MidiMessage::textMetaEvent (6, chords::name (m.chord, m.bassPc)), q.snap (m.beat) - origin);
+                seq.addEvent (juce::MidiMessage::textMetaEvent (6, chords::name (m.chord, m.bassPc)), q.snap (m.beat) - barZero);
     }
 
     seq.sort();

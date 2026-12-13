@@ -64,6 +64,14 @@ public:
     void selectAll (NoteKind, bool select);
     void deleteSelected (NoteKind);
 
+    // Where the take started: its first note since it was cleared (< 0 = empty).
+    double getOrigin() const { return origin; }
+
+    // Splits the take at cut: returns everything that started before it
+    // (notes still held end at cut) and keeps the rest, which becomes a new
+    // take starting at cut.
+    Take splitBefore (double cut);
+
     // Bumped on every change, so views know when to redraw.
     int getVersion() const { return version; }
     void touch() { ++version; }
@@ -81,6 +89,7 @@ public:
 private:
     std::vector<TakeNote> list;
     std::vector<ChordMark> marks;
+    double origin = -1.0;
     int version = 0;
 };
 

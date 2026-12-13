@@ -106,6 +106,7 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
     : AudioProcessorEditor (p), proc (p),
       tempoBar (p),
       takeView (p),
+      sequencer (p),
       mGate      (p.apvts, ParamIDs::mGate,      "GATE",       "Input level needed before anything plays"),
       mConf      (p.apvts, ParamIDs::mConf,      "CONFIDENCE", "How clearly pitched the sound must be. Raise it if breaths or consonants trigger notes"),
       mStability (p.apvts, ParamIDs::mStability, "STABILITY",  "How long a pitch must hold before it triggers. Higher = fewer glitches, more latency"),
@@ -172,6 +173,13 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
     saveTakeButton.onClick = [this] { saveFile (takeView.exportMidi()); };
     addAndMakeVisible (saveTakeButton);
 
+    takeLimitBox.addItemList (Vox2MidiProcessor::takeLimitNames(), 1);
+    takeLimitBox.setTooltip ("Longest take. When a take gets this long it's saved as .mid in Documents\\Vox2Midi\\Takes\n"
+                             "and a new one starts. With Quantize on, the cut falls on the closest beat.");
+    takeLimitAtt = std::make_unique<ComboAttachment> (p.apvts, ParamIDs::takeLimit, takeLimitBox);
+    addAndMakeVisible (takeLimitBox);
+    shownAutoSaves = proc.getAutoSaveCount();
+
     takeTile.makeFile = [this] { return takeView.exportMidi(); };
     takeTile.setTooltip ("Drag into your DAW: the selected notes, or the whole take when nothing is selected");
     addAndMakeVisible (takeTile);
@@ -221,10 +229,22 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
             proc.clearTraining (slot);
             setStatus ("Cleared " + juce::String (drumSlotName (slot)) + " examples");
         };
+        pad->onAny = [this] (int slot, bool on)
+        {
+            if (auto* prm = proc.apvts.getParameter (ParamIDs::anyPad))
+            {
+                prm->beginChangeGesture();
+                prm->setValueNotifyingHost (prm->convertTo0to1 ((float) (on ? slot + 1 : 0)));
+                prm->endChangeGesture();
+            }
+            setStatus (on ? "Any sound now plays " + juce::String (drumSlotName (slot)) + "; the other pads are muted"
+                          : juce::String ("Any is off: every pad listens again"));
+        };
         addChildComponent (*pad);
         pads.push_back (std::move (pad));
     }
 
+    sequencer.onStatus = [this] (const juce::String& s) { setStatus (s); };
     addChildComponent (sequencer);
 
     for (auto* k : { &bGate, &bSens, &bRetrigger, &bLength, &velocityKnobBeat })
@@ -416,6 +436,7 @@ void Vox2MidiEditor::timerCallback()
 
         const auto model = proc.copyDrumModel();
         const int training = proc.trainSlot.load();
+        const int anySlot = proc.getBeatSettings().anySlot;
         for (int i = 0; i < kNumDrumSlots; ++i)
         {
             auto& pad = *pads[(size_t) i];
@@ -428,19 +449,16 @@ void Vox2MidiEditor::timerCallback()
             pad.tick();
             pad.setExampleCount (model.count[(size_t) i]);
             pad.setTraining (training == i);
+            pad.setAnyPad (anySlot);
         }
+        sequencer.refresh();
         clearAllButton.setEnabled (model.numTrainedSlots() > 0);
     }
 
-    // Loop view: always drain the hit FIFO so it never fills up while hidden.
+    if (proc.getAutoSaveCount() != shownAutoSaves)
     {
-        std::array<Vox2MidiProcessor::BeatHit, 64> hits;
-        int n;
-        while ((n = proc.popBeatHits (hits.data(), (int) hits.size())) > 0)
-            for (int i = 0; i < n; ++i)
-                sequencer.addHit (hits[(size_t) i].slot, hits[(size_t) i].velocity, hits[(size_t) i].beat);
-        if (shownMode == Mode::Beat)
-            sequencer.setClock (proc.getBeatClock(), proc.getBpm());
+        shownAutoSaves = proc.getAutoSaveCount();
+        setStatus (proc.getAutoSaveMessage());
     }
 
     updateTakeTools();
@@ -623,13 +641,15 @@ void Vox2MidiEditor::resized()
 
     // Tempo strip: tempo on the left, the take's tools on the right
     auto strip = r.removeFromTop (kStripH).reduced (16, 0).withTrimmedBottom (6).reduced (14, 5);
-    auto tools = strip.removeFromRight (juce::jlimit (300, 460, strip.getWidth() - 540));
+    auto tools = strip.removeFromRight (juce::jlimit (330, 520, strip.getWidth() - 530));
+    takeLimitBox.setBounds (tools.removeFromRight (74).reduced (0, 2));
+    tools.removeFromRight (6);
     saveTakeButton.setBounds (tools.removeFromRight (96));
     tools.removeFromRight (6);
     clearTakeButton.setBounds (tools.removeFromLeft (60));
     tools.removeFromLeft (6);
     takeTile.setBounds (tools);
-    tempoBar.setBounds (strip.withWidth (std::min (strip.getWidth(), 500)));
+    tempoBar.setBounds (strip.withWidth (std::min (strip.getWidth(), 530)));
 
     auto body = r.reduced (16, 0);
     auto footer = body.removeFromBottom (kFooterH).reduced (0, 10);
@@ -643,7 +663,7 @@ void Vox2MidiEditor::resized()
         const int gap = 10;
         auto padArea = area.removeFromTop (juce::jlimit (170, 300, area.getHeight() * 38 / 100));
         area.removeFromTop (gap);
-        sequencer.setBounds (area.removeFromTop (juce::jlimit (110, 220, area.getHeight() * 40 / 100)));
+        sequencer.setBounds (area.removeFromTop (juce::jlimit (130, 240, area.getHeight() * 45 / 100)));
         area.removeFromTop (gap);
         takeView.setBounds (area);
 

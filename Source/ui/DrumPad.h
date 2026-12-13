@@ -17,9 +17,11 @@ public:
     void tick();                         // call from the UI timer
     void setExampleCount (int n);
     void setTraining (bool);
+    void setAnyPad (int anySlot);        // which pad (if any) takes every hit
 
     std::function<void (int slot, bool start)> onTrain;
     std::function<void (int slot)> onClear;
+    std::function<void (int slot, bool on)> onAny;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -29,11 +31,12 @@ private:
     float glow = 0.0f;
     int examples = 0;
     bool training = false;
+    int anyPad = -1;
 
     juce::RangedAudioParameter* noteParam = nullptr;
     int shownNote = -1;
     juce::Slider noteSlider;
-    juce::TextButton trainButton { "Train" }, clearButton { "Clear" };
+    juce::TextButton trainButton { "Train" }, clearButton { "Clear" }, anyButton { "Any" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> noteAttachment;
 };
 

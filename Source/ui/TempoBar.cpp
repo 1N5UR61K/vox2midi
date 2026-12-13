@@ -116,11 +116,56 @@ void BpmBox::paint (juce::Graphics& g)
 }
 
 // ---------------------------------------------------------------------------
+// TransportButton
+// ---------------------------------------------------------------------------
+void TransportButton::setState (bool isRunning, bool hostInCharge)
+{
+    if (isRunning == runningNow && hostInCharge == host) return;
+    runningNow = isRunning;
+    host = hostInCharge;
+    setTooltip (host ? juce::String ("The DAW's transport is in charge: the clock runs while the DAW plays")
+                     : runningNow ? juce::String ("Stop the clock: nothing is recorded into the take or the loop while stopped\n(the live MIDI still goes out)")
+                                  : juce::String ("Play: start the clock (from the top of the loop)"));
+    repaint();
+}
+
+void TransportButton::paintButton (juce::Graphics& g, bool over, bool down)
+{
+    auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (runningNow ? accent.withAlpha (host ? 0.15f : 0.25f) : theme::panelHi.brighter (over ? 0.1f : 0.0f));
+    g.fillRoundedRectangle (r, 6.0f);
+    g.setColour (runningNow ? accent.withAlpha (host ? 0.5f : 0.9f) : theme::line);
+    g.drawRoundedRectangle (r, 6.0f, 1.0f);
+
+    auto icon = r.withSizeKeepingCentre (11.0f, 11.0f).translated (down ? 0.5f : 0.0f, down ? 0.5f : 0.0f);
+    g.setColour (host ? theme::dim : theme::text);
+    if (runningNow)
+        g.fillRoundedRectangle (icon.reduced (0.5f), 1.5f);   // stop
+    else
+    {
+        juce::Path p;
+        p.addTriangle (icon.getX() + 1.0f, icon.getY(), icon.getRight(), icon.getCentreY(), icon.getX() + 1.0f, icon.getBottom());
+        g.fillPath (p);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TempoBar
 // ---------------------------------------------------------------------------
 TempoBar::TempoBar (Vox2MidiProcessor& p) : proc (p)
 {
     accent = theme::melody;
+
+    transport.onClick = [this]
+    {
+        if (proc.isHostControlled())
+        {
+            if (onStatus) onStatus ("The DAW is in charge: the clock runs while the DAW plays");
+            return;
+        }
+        proc.setRunning (! proc.isRunning());
+    };
+    addAndMakeVisible (transport);
 
     bpmBox.setTooltip ("Tempo in BPM. Drag up/down or scroll to change it (hold Ctrl for fine steps).\n"
                        "Double-click to type a value, Alt-click for 120.\n"
@@ -162,11 +207,13 @@ TempoBar::~TempoBar() = default;
 void TempoBar::setAccent (juce::Colour c)
 {
     accent = c;
+    transport.setAccent (c);
     repaint();
 }
 
 void TempoBar::refresh()
 {
+    transport.setState (proc.isRunning(), proc.isHostControlled());
     const bool synced = proc.isSyncedToHost();
     if (! bpmBox.isBeingEdited())
         bpmBox.setValue (proc.getBpm(), juce::dontSendNotification);
@@ -222,6 +269,8 @@ void TempoBar::resized()
 {
     auto r = getLocalBounds().reduced (0, 4);
     r.removeFromLeft (52);
+    transport.setBounds (r.removeFromLeft (32));
+    r.removeFromLeft (6);
     bpmBox.setBounds (r.removeFromLeft (74));
     r.removeFromLeft (6);
     tapButton.setBounds (r.removeFromLeft (46));
@@ -235,7 +284,7 @@ void TempoBar::resized()
     r.removeFromLeft (18);
     quantizeButton.setBounds (r.removeFromLeft (84));
     r.removeFromLeft (6);
-    gridBox.setBounds (r.removeFromLeft (76));
+    gridBox.setBounds (r.removeFromLeft (72));
 }
 
 } // namespace v2m

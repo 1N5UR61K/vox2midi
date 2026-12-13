@@ -7,6 +7,7 @@
 #include "dsp/ChordEngine.h"
 #include "dsp/WoodClick.h"
 #include "dsp/NoteLengths.h"
+#include "dsp/LoopSequencer.h"
 #include "Take.h"
 #include "WinVirtualMidi.h"
 
@@ -51,6 +52,13 @@ namespace ParamIDs
     inline constexpr const char* click      = "click";
     inline constexpr const char* quantize   = "quantize";
     inline constexpr const char* qGrid      = "qGrid";
+    inline constexpr const char* takeLimit  = "takeLimit";
+
+    inline constexpr const char* anyPad     = "anyPad";
+    inline constexpr const char* seqBars    = "seqBars";
+    inline constexpr const char* seqOverdub = "seqOverdub";
+    inline constexpr const char* seqRefresh = "seqRefresh";
+    inline constexpr const char* seqPlay    = "seqPlay";
 }
 
 class Vox2MidiProcessor : public juce::AudioProcessor,
@@ -111,16 +119,33 @@ public:
     Quantize getQuantize() const;
 
     // Take clock, in quarter-note beats: follows the DAW's bar grid while it
-    // plays (when synced), otherwise runs freely at the tempo. Never goes back.
+    // plays (when synced), otherwise runs freely at the tempo. Never goes back,
+    // and stands still while the transport is stopped.
     double getBeatClock() const { return beatClock.load(); }
+
+    // ---- Transport -------------------------------------------------------------
+    // In a DAW the clock runs while the DAW plays. On its own (Standalone) it
+    // has its own Play/Stop. Notes are only recorded while it runs; the live
+    // MIDI always goes out.
+    bool isRunning() const { return running.load(); }
+    bool isHostControlled() const { return hostControlled.load(); }
+    void setRunning (bool r) { manualRun.store (r); }   // ignored while a DAW is in charge
 
     // ---- The take: every note played, kept until cleared ---------------------
     Take& getTake() { return take; }
     void drainTake();   // message thread: moves new notes from the audio thread into the take
 
-    // Beat hits for the loop view (audio thread -> FIFO -> message thread).
-    struct BeatHit { int slot; float velocity; double beat; };
-    int popBeatHits (BeatHit* dest, int maxHits);
+    // Longest take, in beats at the current tempo (whole beats when quantizing).
+    // When a take gets that long it is saved as .mid and a new one starts.
+    double getTakeLimitBeats() const;
+    static juce::StringArray takeLimitNames();
+    static juce::File takesFolder();
+    int getAutoSaveCount() const { return autoSaveCount; }
+    juce::String getAutoSaveMessage() const { return autoSaveMessage; }
+
+    // ---- Beat loop ---------------------------------------------------------------
+    void copyPattern (SeqPattern& dest);       // message thread: what to draw
+    void eraseLoop() { seqClearRequest.store (true); }
 
     bool hasVirtualMidiOut() const { return virtualOut != nullptr || winVirtualOut != nullptr; }
 
@@ -129,10 +154,14 @@ public:
 private:
     void timerCallback() override { drainTake(); }
     void updateClock (int numSamples, double& blockStartBeat, double& beatsPerSample);
+    void mixToMono (const juce::AudioBuffer<float>&, int numIn, int start, int n);
     void renderClick (juce::AudioBuffer<float>&, double blockStartBeat, double beatsPerSample);
     void pushTakeEvents (const juce::MidiBuffer&, Mode, const BeatSettings&, double blockStartBeat, double beatsPerSample);
     void pushTakeEvent (const TakeEvent&);
-    void pushBeatHits (const juce::MidiBuffer& chunk, const BeatSettings&, double chunkStartBeat, double beatsPerSample);
+    void recordHits (const juce::MidiBuffer& chunk, const BeatSettings&, double chunkStartBeat, double beatsPerSample);
+    void runLoop (juce::MidiBuffer&, int numSamples, const BeatSettings&, double blockStartBeat, double beatsPerSample);
+    void flushLoopNotes (juce::MidiBuffer&, int numSamples, bool all);
+    void checkTakeLimit();
     float param (const char* id) const { return apvts.getRawParameterValue (id)->load(); }
 
     MelodyEngine melody;
@@ -145,19 +174,29 @@ private:
     double currentSampleRate = 44100.0;
     int lastMode = -1;
 
-    // Tempo and clock
+    // Tempo, clock and transport
     std::atomic<double> effectiveBpm { 120.0 }, beatClock { 0.0 };
     std::atomic<bool> syncedToHost { false }, hostTempoSeen { false };
+    std::atomic<bool> running { true }, manualRun { true }, hostControlled { false };
     double takeClock = 0.0, expectedHostPpq = 0.0;
-    bool followingHost = false;
+    bool followingHost = false, wasRunning = false;
+    juce::int64 samplesDone = 0;
 
     // Audio thread -> message thread
     juce::AbstractFifo takeFifo { 4096 };
     std::vector<TakeEvent> takeBuffer = std::vector<TakeEvent> (4096);
     Take take;
+    int autoSaveCount = 0;
+    juce::String autoSaveMessage;
 
-    juce::AbstractFifo hitFifo { 512 };
-    std::array<BeatHit, 512> hitBuffer {};
+    // Beat loop (audio thread), and the copy the UI draws
+    LoopSequencer loop;
+    std::atomic<bool> seqClearRequest { false };
+    struct LoopOff { juce::int64 time; int note, channel; };
+    std::array<LoopOff, 128> loopOffs {};
+    int numLoopOffs = 0;
+    juce::SpinLock patternLock;
+    SeqPattern patternCopy;
 
     std::unique_ptr<juce::MidiOutput> virtualOut;
     std::unique_ptr<WinVirtualMidiPort> winVirtualOut;

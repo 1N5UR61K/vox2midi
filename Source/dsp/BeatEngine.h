@@ -21,6 +21,7 @@ struct BeatSettings
     int   fixedVelocity   = 100;
     int   channel         = 10;
     int   trainSlot       = -1;     // >= 0 while the user is training a slot
+    int   anySlot         = -1;     // >= 0: every hit goes to this pad (the others are muted)
 };
 
 // Percussive audio -> drum hits. Spectral-flux onset detection, then a short
@@ -113,6 +114,9 @@ public:
         totalSamples += numSamples;
     }
 
+    // Tests only: every hit's features (+ low ratio, high ratio, centroid).
+    static inline std::vector<std::array<float, kFeatureDim + 3>>* debugLog = nullptr;
+
     // Monitoring for the UI
     std::atomic<float> levelDb { -100.0f };
     std::array<std::atomic<int>, kNumDrumSlots> hitCounter {};
@@ -184,11 +188,23 @@ public:
         f[13] = juce::jlimit (-1.5f, 1.5f, std::log10 ((energy[1] + 1.0e-9f) / (energy[0] + 1.0e-9f)) / 2.0f);
     }
 
-    static int heuristicSlot (float lowRatio, float highRatio, float centroidHz)
+    // Built-in kick / snare / hat, used until the user trains two pads.
+    //  - A hat is hiss: most of its energy above 4.8 kHz, and very noisy
+    //    (zero crossings). A beatbox "ts" into a close mic also carries a
+    //    breath puff that is pure low end, so low end alone can't make a kick.
+    //  - A kick has its energy low *and* stays smooth (few zero crossings),
+    //    with low end still there in the body after the attack.
+    //  - Everything else is a snare (its hiss sits lower, around 1.5-4 kHz).
+    static int heuristicSlot (const DrumFeature& f, float lowRatio, float highRatio, float centroidHz)
     {
-        if (lowRatio > 0.45f || centroidHz < 350.0f)    return 0; // kick
-        if (highRatio > 0.40f || centroidHz > 3500.0f)  return 2; // hi-hat
-        return 1;                                                 // snare
+        const float zc = f[10];        // log2(zero-crossing rate / 1 kHz) / 3: 0.33 = 2 kHz, 1.0 = 8 kHz
+        const float bodyLow = f[12];   // log share of low end after the attack: 0 = all of it
+
+        if (highRatio > 0.45f || (zc > 1.0f && highRatio > 0.3f))
+            return 2;                                                        // hi-hat
+        if (centroidHz < 350.0f || (lowRatio > 0.55f && zc < 0.75f) || (bodyLow > -0.12f && zc < 0.6f && highRatio < 0.15f))
+            return 0;                                                        // kick
+        return 1;                                                            // snare
     }
 
 private:
@@ -277,6 +293,10 @@ private:
                     model->data.add (slot, feature);
             }
         }
+        else if (s.anySlot >= 0 && s.anySlot < kNumDrumSlots)
+        {
+            slot = s.anySlot;   // "Any": whatever the sound, this pad plays
+        }
         else if (model != nullptr)
         {
             const juce::GenericScopedTryLock<juce::SpinLock> sl (model->lock);
@@ -284,8 +304,16 @@ private:
                 slot = model->data.classify (feature);
         }
 
+        if (debugLog != nullptr)
+        {
+            std::array<float, kFeatureDim + 3> row {};
+            std::copy (feature.begin(), feature.end(), row.begin());
+            row[kFeatureDim] = lowR; row[kFeatureDim + 1] = highR; row[kFeatureDim + 2] = centroid;
+            debugLog->push_back (row);
+        }
+
         if (slot < 0)
-            slot = heuristicSlot (lowR, highR, centroid);
+            slot = heuristicSlot (feature, lowR, highR, centroid);
 
         const int note = juce::jlimit (0, 127, s.notes[(size_t) slot]);
         const int velocity = s.dynamicVelocity

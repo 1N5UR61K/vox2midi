@@ -93,7 +93,7 @@ inline void addVocalKick (std::vector<float>& out, double sr, double start, floa
     for (int i = 0; i < (int) (0.15 * sr) && s0 + i < (int) out.size(); ++i)
     {
         const double t = i / sr;
-        const double rise = std::min (1.0, t / 0.008);
+        const double rise = std::min ({ 1.0, t / 0.008, (0.15 - t) / 0.01 });   // fades out: no cut-off click
         phase += 2.0 * juce::MathConstants<double>::pi * (85.0 + 15 * var) / sr;
         const double body = std::sin (phase) + 0.6 * lp.processSample (rng.nextFloat() * 2 - 1);
         out[(size_t) (s0 + i)] += (float) (gain * 0.9 * rise * body * std::exp (-t * 22.0));
@@ -110,10 +110,32 @@ inline void addVocalSnare (std::vector<float>& out, double sr, double start, flo
     for (int i = 0; i < (int) (0.18 * sr) && s0 + i < (int) out.size(); ++i)
     {
         const double t = i / sr;
-        const double rise = std::min (1.0, t / 0.006);
+        const double rise = std::min ({ 1.0, t / 0.006, (0.18 - t) / 0.01 });
         phase += 2.0 * juce::MathConstants<double>::pi * (160.0 + 20 * var) / sr;
         const double v = 1.6 * bp.processSample (rng.nextFloat() * 2 - 1) + 0.3 * std::sin (phase) * std::exp (-t * 40.0);
         out[(size_t) (s0 + i)] += (float) (gain * 0.7 * rise * v * std::exp (-t * 14.0));
+    }
+}
+
+// Beatbox hi-hat "ts" into a close mic: a short "t" click, a breath puff that
+// hits the mic as a low thump (wind), then the "s" hiss. The puff makes the
+// first milliseconds look like a kick; `puff` sets how strong it is.
+inline void addVocalHat (std::vector<float>& out, double sr, double start, float gain, juce::Random& rng, float var = 0.0f, float puff = 1.0f)
+{
+    const int s0 = (int) (start * sr);
+    juce::dsp::IIR::Filter<float> click, wind, hiss;
+    click.coefficients = juce::dsp::IIR::Coefficients<float>::makeBandPass (sr, 3500.0, 0.8);
+    wind.coefficients  = juce::dsp::IIR::Coefficients<float>::makeLowPass (sr, 110.0 + 30 * var, 0.9);
+    hiss.coefficients  = juce::dsp::IIR::Coefficients<float>::makeHighPass (sr, 4500.0 + 1200 * var, 0.7);
+    for (int i = 0; i < (int) (0.12 * sr) && s0 + i < (int) out.size(); ++i)
+    {
+        const double t = i / sr;
+        const float n = rng.nextFloat() * 2 - 1;
+        const double c = 1.4 * click.processSample (n) * std::exp (-t * 500.0);
+        const double w = puff * 6.0 * wind.processSample (rng.nextFloat() * 2 - 1) * std::exp (-t * 120.0);
+        const double rise = std::min (1.0, t / 0.004);
+        const double s = 1.2 * hiss.processSample (rng.nextFloat() * 2 - 1) * rise * std::exp (-t * (28.0 + 10 * var));
+        out[(size_t) (s0 + i)] += (float) (gain * (c + w + s));
     }
 }
 

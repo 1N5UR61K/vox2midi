@@ -112,6 +112,7 @@ std::vector<int> classifyPattern (double sr, DrumModel* model, const juce::Strin
             case 'H': addHat   (audio, sr, t, g * 0.8f, rng, var); break;
             case 'k': addVocalKick  (audio, sr, t, g * 1.3f, rng, var * (rng.nextFloat() * 2 - 1)); break;
             case 's': addVocalSnare (audio, sr, t, g * 1.3f, rng, var * (rng.nextFloat() * 2 - 1)); break;
+            case 'h': addVocalHat   (audio, sr, t, g * 0.9f, rng, var * (rng.nextFloat() * 2 - 1), 1.0f + 3.0f * rng.nextFloat()); break;
             default: break;
         }
     }
@@ -196,7 +197,58 @@ void testTraining (double sr)
     check (copy.count == model.data.count, "model XML round-trip");
 }
 
-// Beatbox kick vs snare that share the same mouth click. Optionally one
+// Beatbox kit with hats that carry a breath puff (looks like a kick at first).
+// Built-in detection and a trained model must both keep the hats apart.
+void testVocalKit (double sr, bool trained)
+{
+    std::cout << "Beatbox kick / snare / hat with breath puffs @ " << sr << " Hz (" << (trained ? "trained" : "built-in") << ")\n";
+    DrumModel model;
+    if (trained)
+    {
+        auto train = [&] (int slot, char sound, int seed)
+        {
+            juce::Random rng (seed);
+            std::vector<float> audio ((size_t) (sr * 3.0), 0.0f);
+            for (int i = 0; i < 8; ++i)
+            {
+                const float var = (rng.nextFloat() - 0.5f) * 0.6f;
+                const float g = 0.3f + 0.15f * rng.nextFloat();
+                if (sound == 'k') addVocalKick  (audio, sr, 0.1 + 0.3 * i, g, rng, var);
+                if (sound == 's') addVocalSnare (audio, sr, 0.1 + 0.3 * i, g, rng, var);
+                if (sound == 'h') addVocalHat   (audio, sr, 0.1 + 0.3 * i, g, rng, var, 1.0f + 3.0f * rng.nextFloat());
+            }
+            addNoiseFloor (audio, 0.002f, rng);
+            BeatEngine engine;
+            engine.prepare (sr, &model);
+            BeatSettings s;
+            s.trainSlot = slot;
+            run (engine, audio, sr, s);
+        };
+        train (0, 'k', 300); train (1, 's', 301); train (2, 'h', 302);
+    }
+
+    const juce::String pattern = "khshkhshkkhshhsh";
+    int correct = 0, count = 0, total = 0, hatAsKick = 0;
+    juce::String got;
+    for (int seed : { 21, 22, 23 })
+    {
+        auto slots = classifyPattern (sr, trained ? &model : nullptr, pattern, 0.6f, seed, count);
+        total += pattern.length();
+        if (count != pattern.length()) { got << "(" << count << " hits) "; continue; }
+        for (int i = 0; i < count; ++i)
+        {
+            const int want = pattern[i] == 'k' ? 0 : pattern[i] == 's' ? 1 : 2;
+            correct += slots[(size_t) i] == want ? 1 : 0;
+            hatAsKick += (want == 2 && slots[(size_t) i] == 0) ? 1 : 0;
+            got << "KSHP"[slots[(size_t) i]];
+        }
+        got << " ";
+    }
+    check (correct >= total - (trained ? 1 : 3) && hatAsKick == 0,
+           "kit " + juce::String (correct) + "/" + juce::String (total) + ", hats heard as kick: " + juce::String (hatAsKick) + "  got " + got);
+}
+
+// Beatbox kick vs snare that share the same mouth click.// Beatbox kick vs snare that share the same mouth click. Optionally one
 // kick-like hit sneaks into the snare training (a stray double trigger or a
 // wrong sound), which must not make kicks come out as snares.
 void testVocalKickSnare (double sr, bool strayExample)
@@ -459,9 +511,30 @@ void testSilence (double sr)
 }
 } // namespace
 
+void dumpFeatures()
+{
+    const double sr = 48000.0;
+    std::vector<std::array<float, kFeatureDim + 3>> log;
+    BeatEngine::debugLog = &log;
+    for (char c : juce::String ("khs"))
+    {
+        log.clear();
+        int count = 0;
+        juce::String pat; for (int i = 0; i < 12; ++i) pat << c;
+        classifyPattern (sr, nullptr, pat, 0.6f, 5, count);
+        std::cout << "sound " << c << "\n";
+        for (auto& r : log)
+        {
+            for (auto v : r) std::cout << juce::String (v, 2).paddedLeft (' ', 8);
+            std::cout << "\n";
+        }
+    }
+    BeatEngine::debugLog = nullptr;
+}
+
 int main()
 {
-    if (std::getenv ("V2M_CHORDDEBUG")) { debugChordFrames (48000.0); return 0; }
+    if (std::getenv ("V2M_FEAT")) { dumpFeatures(); return 0; }    if (std::getenv ("V2M_CHORDDEBUG")) { debugChordFrames (48000.0); return 0; }
 
     for (double sr : { 44100.0, 48000.0, 96000.0 })
     {
@@ -470,6 +543,11 @@ int main()
     }
     testSlide (48000.0);
     testTraining (48000.0);
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        testVocalKit (sr, false);
+        testVocalKit (sr, true);
+    }
     for (double sr : { 44100.0, 48000.0, 96000.0 })
     {
         testVocalKickSnare (sr, false);

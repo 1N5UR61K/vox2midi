@@ -63,7 +63,7 @@ juce::Rectangle<float> TakeView::rollArea() const
 {
     auto r = getLocalBounds().toFloat().reduced (8.0f, 6.0f);
     r.removeFromBottom (14.0f);   // scroll bar
-    r.removeFromTop (20.0f);      // bar ruler
+    r.removeFromTop (rulerHeight());   // bar ruler (+ chord names)
     r.removeFromLeft (isPitch() ? 40.0f : 56.0f);
     if (isPitch()) r.removeFromRight (18.0f);   // level meter
     return r;
@@ -72,7 +72,7 @@ juce::Rectangle<float> TakeView::rollArea() const
 juce::Rectangle<float> TakeView::rulerArea() const
 {
     auto roll = rollArea();
-    return { roll.getX(), roll.getY() - 20.0f, roll.getWidth(), 18.0f };
+    return { roll.getX(), roll.getY() - rulerHeight(), roll.getWidth(), rulerHeight() - 2.0f };
 }
 
 double TakeView::viewStart() const
@@ -131,9 +131,14 @@ juce::Rectangle<float> TakeView::noteRect (const TakeNote& n, const Quantize& q)
 void TakeView::update (float pitch, float levelDb, float gateDb, const juce::String& badge)
 {
     clock = proc.getBeatClock();
+    running = proc.isRunning();
     level = levelDb;
     gate = gateDb;
     badgeText = badge;
+
+    // Sound coming in but under the gate for a while: say so on the badge.
+    if (badge.isEmpty() && level > gate - 30.0f && level <= gate) ++quietFrames;
+    else quietFrames = 0;
 
     if (kind == NoteKind::Melody)
     {
@@ -641,13 +646,14 @@ void TakeView::paint (juce::Graphics& g)
         g.reduceClipRegion (ruler.toNearestInt());
         g.setFont (theme::font (10.5f, true));
         const float pxPerBar = pxPerBeat * 4.0f;
+        const float numbersH = kind == NoteKind::Chord ? 14.0f : ruler.getHeight();
         const int every = pxPerBar >= 34.0f ? 1 : pxPerBar >= 17.0f ? 2 : pxPerBar >= 8.0f ? 4 : pxPerBar >= 4.0f ? 8 : 32;
         for (long long bar = (long long) std::floor (from / 4.0); bar * 4.0 < to; ++bar)
         {
             if (bar < 0 || bar % every != 0) continue;
             const float x = beatToX ((double) bar * 4.0);
             g.setColour (theme::dim);
-            g.drawText (juce::String (bar + 1), juce::Rectangle<float> (x + 3.0f, ruler.getY(), 40.0f, ruler.getHeight()),
+            g.drawText (juce::String (bar + 1), juce::Rectangle<float> (x + 3.0f, ruler.getY(), 40.0f, numbersH),
                         juce::Justification::centredLeft);
         }
 
@@ -663,10 +669,11 @@ void TakeView::paint (juce::Graphics& g)
                 const double next = i + 1 < marks.size() ? q.snap (marks[i + 1].beat) : clock;
                 if (next < from || b > to) continue;
                 const float x1 = std::max (beatToX (b), ruler.getX()), x2 = std::min (beatToX (next), ruler.getRight());
+                const auto row = ruler.withTrimmedTop (numbersH + 1.0f);
                 g.setColour (accent.withAlpha (0.18f));
-                g.fillRoundedRectangle (juce::Rectangle<float> (x1, ruler.getY() + 1.0f, std::max (2.0f, x2 - x1 - 2.0f), ruler.getHeight() - 2.0f), 3.0f);
+                g.fillRoundedRectangle (juce::Rectangle<float> (x1, row.getY(), std::max (2.0f, x2 - x1 - 2.0f), row.getHeight()), 3.0f);
                 g.setColour (accent);
-                g.drawText (chords::name (m.chord, m.bassPc), juce::Rectangle<float> (x1 + 4.0f, ruler.getY(), std::max (0.0f, x2 - x1 - 6.0f), ruler.getHeight()),
+                g.drawText (chords::name (m.chord, m.bassPc), juce::Rectangle<float> (x1 + 4.0f, row.getY(), std::max (0.0f, x2 - x1 - 6.0f), row.getHeight()),
                             juce::Justification::centredLeft, false);
             }
         }
@@ -686,6 +693,14 @@ void TakeView::paint (juce::Graphics& g)
             g.setColour (accent);
             g.drawText (badgeText, badge, juce::Justification::centred);
         }
+        else if (quietFrames > 20)
+        {
+            // Sound is coming in, but it's quieter than the gate.
+            g.setFont (theme::font (11.5f, true));
+            g.setColour (theme::rec);
+            g.drawText ("too quiet:", badge.withTrimmedBottom (24.0f).translated (0.0f, 4.0f), juce::Justification::centred);
+            g.drawText ("turn GATE down", badge.withTrimmedTop (22.0f).translated (0.0f, -4.0f), juce::Justification::centred);
+        }
         else
         {
             g.setFont (theme::font (12.0f));
@@ -698,10 +713,19 @@ void TakeView::paint (juce::Graphics& g)
         auto toY = [&] (float db) { return meter.getBottom() - juce::jmap (juce::jlimit (-80.0f, 0.0f, db), -80.0f, 0.0f, 0.0f, meter.getHeight()); };
         g.setColour (theme::line);
         g.fillRoundedRectangle (meter, 3.0f);
-        g.setColour (level > gate ? accent : theme::dim);
+        g.setColour (level > gate ? accent : theme::text.withAlpha (0.45f));   // under the gate: grey but visible
         g.fillRoundedRectangle (meter.withTop (toY (level)), 3.0f);
         g.setColour (theme::text);
         g.fillRect (meter.getX() - 3.0f, toY (gate) - 1.0f, meter.getWidth() + 6.0f, 2.0f);
+    }
+
+    // ---- Stopped
+    if (! running)
+    {
+        g.setColour (theme::dim);
+        g.setFont (theme::font (11.0f, true));
+        g.drawText (proc.isHostControlled() ? "STOPPED - records while the DAW plays" : "STOPPED - press Play to record",
+                    juce::Rectangle<float> (roll.getX() + 8.0f, roll.getY() + 6.0f, 320.0f, 14.0f), juce::Justification::centredLeft);
     }
 
     // ---- First-time hint

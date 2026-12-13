@@ -71,7 +71,7 @@ private:
     void setStatus (const juce::String&, bool error = false);
     int sidePanelWidth() const;
 
-    static constexpr int kMinWidth = 920, kMinHeight = 700, kMaxWidth = 2400, kMaxHeight = 1600;
+    static constexpr int kMinWidth = 1000, kMinHeight = 700, kMaxWidth = 2400, kMaxHeight = 1600;
     static constexpr const char* kWidthProp  = "editorWidth";
     static constexpr const char* kHeightProp = "editorHeight";
 
@@ -92,7 +92,9 @@ private:
     TempoBar tempoBar;
     juce::TextButton clearTakeButton { "Clear" }, saveTakeButton { "Save .mid..." };
     MidiDragTile takeTile;
-    int shownTakeCount = -1, shownTakeSelected = -1;
+    juce::ComboBox takeLimitBox;
+    std::unique_ptr<ComboAttachment> takeLimitAtt;
+    int shownTakeCount = -1, shownTakeSelected = -1, shownAutoSaves = 0;
 
     // The take (all modes)
     TakeView takeView;

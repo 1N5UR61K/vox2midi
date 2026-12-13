@@ -6,13 +6,14 @@
 namespace v2m::notelengths
 {
 
-// Quantize grid values, the same set as Sourceweaver: longest to shortest,
+// Quantize grid values, the same set as Sourceweaver down to 1/32 (anything
+// shorter is finer than a voice can place a note): longest to shortest,
 // dotted = x1.5, triplet = x2/3. Lengths are in quarter-note beats.
 struct NoteLength { const char* name; double beats; };
 
-inline const std::array<NoteLength, 19>& all()
+inline const std::array<NoteLength, 16>& all()
 {
-    static const std::array<NoteLength, 19> l {{
+    static const std::array<NoteLength, 16> l {{
         { "1/1",   4.0 },
         { "1/2D",  3.0 },
         { "1/2",   2.0 },
@@ -29,9 +30,7 @@ inline const std::array<NoteLength, 19>& all()
         { "1/32D", 0.1875 },
         { "1/32",  0.125 },
         { "1/32T", 1.0 / 12.0 },
-        { "1/64",  0.0625 },
-        { "1/64T", 1.0 / 24.0 },
-        { "1/128", 0.03125 },
+
     }};
     return l;
 }

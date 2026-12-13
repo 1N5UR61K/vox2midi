@@ -54,6 +54,7 @@ private:
     bool isPitch() const { return kind != NoteKind::Beat; }
     juce::Rectangle<float> rollArea() const;
     juce::Rectangle<float> rulerArea() const;
+    float rulerHeight() const { return kind == NoteKind::Chord ? 36.0f : 20.0f; }
     double viewStart() const;
     double xToBeat (float x) const;
     float beatToX (double beat) const;
@@ -86,6 +87,8 @@ private:
     std::deque<TracePoint> trace;
     float level = -100.0f, gate = -45.0f;
     juce::String badgeText;
+    int quietFrames = 0;           // signal there, but under the gate
+    bool running = true;
     int lastVersion = -1;
 
     // Mouse

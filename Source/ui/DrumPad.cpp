@@ -22,6 +22,20 @@ DrumPad::DrumPad (int slotIndex, juce::AudioProcessorValueTreeState& apvts) : sl
     clearButton.setTooltip ("Forget the examples recorded for this pad");
     clearButton.onClick = [this] { if (onClear) onClear (slot); };
     addAndMakeVisible (clearButton);
+
+    anyButton.setClickingTogglesState (false);
+    anyButton.setTooltip ("Any sound plays this pad: every hit goes here and the other pads are muted.\n"
+                          "For sounds that won't train, or just for fun. Click again to switch it off.");
+    anyButton.onClick = [this] { if (onAny) onAny (slot, anyPad != slot); };
+    addAndMakeVisible (anyButton);
+}
+
+void DrumPad::setAnyPad (int a)
+{
+    if (a == anyPad) return;
+    anyPad = a;
+    anyButton.setToggleState (a == slot, juce::dontSendNotification);
+    repaint();
 }
 
 void DrumPad::flash (float velocity01)
@@ -65,8 +79,9 @@ void DrumPad::paint (juce::Graphics& g)
     auto r = getLocalBounds().toFloat().reduced (1.0f);
     g.setColour (theme::panelHi.interpolatedWith (theme::beat, glow * 0.55f));
     g.fillRoundedRectangle (r, 10.0f);
-    g.setColour (training ? theme::rec : (glow > 0.0f ? theme::beat.withAlpha (0.6f + 0.4f * glow) : theme::line));
-    g.drawRoundedRectangle (r, 10.0f, training ? 2.0f : 1.0f);
+    const bool isAny = anyPad == slot, muted = anyPad >= 0 && ! isAny;
+    g.setColour (training ? theme::rec : isAny ? theme::beat : (glow > 0.0f ? theme::beat.withAlpha (0.6f + 0.4f * glow) : theme::line));
+    g.drawRoundedRectangle (r, 10.0f, training || isAny ? 2.0f : 1.0f);
 
     auto content = r.reduced (14.0f, 10.0f);
     auto header = content.removeFromTop (28.0f);
@@ -77,6 +92,8 @@ void DrumPad::paint (juce::Graphics& g)
     g.setFont (theme::font (12.0f));
     g.setColour (training ? theme::rec : theme::dim);
     const juce::String status = training ? "Listening... make the sound"
+                              : isAny ? juce::String ("any sound")
+                              : muted ? juce::String ("muted")
                               : examples > 0 ? juce::String (examples) + " example" + (examples == 1 ? "" : "s")
                               : slot == 3 ? juce::String ("train me")
                                           : juce::String ("built-in");
@@ -90,6 +107,12 @@ void DrumPad::paint (juce::Graphics& g)
         g.setColour (glow > 0.0f ? theme::text : theme::dim.withAlpha (0.55f));
         g.drawText (juce::MidiMessage::getMidiNoteName (shownNote, true, true, 4), middle, juce::Justification::centred);
     }
+
+    if (muted)
+    {
+        g.setColour (theme::bg.withAlpha (0.45f));
+        g.fillRoundedRectangle (r, 10.0f);
+    }
 }
 
 void DrumPad::resized()
@@ -97,11 +120,15 @@ void DrumPad::resized()
     auto r = getLocalBounds().reduced (14, 10);
     r.removeFromTop (34);
     auto bottom = r.removeFromBottom (28);
-    clearButton.setBounds (bottom.removeFromRight (60));
-    bottom.removeFromRight (6);
-    trainButton.setBounds (bottom.removeFromRight (70));
+    const int buttons = 60 + 6 + 54 + 6 + 46;
+    const int w = juce::jlimit (60, 110, bottom.getWidth() - buttons - 8);
+    auto right = bottom.removeFromRight (buttons);
+    trainButton.setBounds (right.removeFromLeft (60));
+    right.removeFromLeft (6);
+    clearButton.setBounds (right.removeFromLeft (54));
+    right.removeFromLeft (6);
+    anyButton.setBounds (right);
     bottom.removeFromRight (8);
-    const int w = std::min (bottom.getWidth(), 110);
     noteSlider.setBounds (bottom.removeFromLeft (w).withSizeKeepingCentre (w, 26));
 }
 

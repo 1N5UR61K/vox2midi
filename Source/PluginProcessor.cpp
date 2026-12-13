@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "MidiFileUtils.h"
 
 namespace v2m
 {
@@ -64,6 +65,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout Vox2MidiProcessor::createLay
     layout.add (std::make_unique<APB> (juce::ParameterID { ParamIDs::click, 1 }, "Click", false));
     layout.add (std::make_unique<APB> (juce::ParameterID { ParamIDs::quantize, 1 }, "Quantize", false));
     layout.add (std::make_unique<APC> (juce::ParameterID { ParamIDs::qGrid, 1 }, "Quantize Grid", notelengths::names(), notelengths::kDefaultIndex));
+    layout.add (std::make_unique<APC> (juce::ParameterID { ParamIDs::takeLimit, 1 }, "Take Length", takeLimitNames(), takeLimitNames().size() - 1));
+
+    // Beat pads and loop
+    layout.add (std::make_unique<APC> (juce::ParameterID { ParamIDs::anyPad, 1 }, "Any Sound To Pad",
+                                       juce::StringArray { "Off", "Kick", "Snare", "Hi-Hat", "Perc" }, 0));
+    layout.add (std::make_unique<APC> (juce::ParameterID { ParamIDs::seqBars, 1 }, "Loop Length", juce::StringArray { "2 Bars", "4 Bars" }, 0));
+    layout.add (std::make_unique<APB> (juce::ParameterID { ParamIDs::seqOverdub, 1 }, "Loop Overdub", false));
+    layout.add (std::make_unique<APB> (juce::ParameterID { ParamIDs::seqRefresh, 1 }, "Loop Refresh", false));
+    layout.add (std::make_unique<APB> (juce::ParameterID { ParamIDs::seqPlay, 1 }, "Loop Playback", true));
 
     return layout;
 }
@@ -194,7 +204,65 @@ BeatSettings Vox2MidiProcessor::getBeatSettings() const
     for (int i = 0; i < kNumDrumSlots; ++i)
         s.notes[(size_t) i] = (int) get (ParamIDs::bNote (i));
     s.trainSlot = trainSlot.load();
+    s.anySlot = (int) std::lround (get (ParamIDs::anyPad)) - 1;
     return s;
+}
+
+// ---------------------------------------------------------------------------
+// Take length
+// ---------------------------------------------------------------------------
+namespace { const double takeLimitSeconds[] { 11.0, 30.0, 60.0, 120.0, 300.0, 660.0 }; }
+
+juce::StringArray Vox2MidiProcessor::takeLimitNames()
+{
+    return { "11 sec", "30 sec", "1 min", "2 min", "5 min", "11 min" };
+}
+
+double Vox2MidiProcessor::getTakeLimitBeats() const
+{
+    const int i = juce::jlimit (0, 5, (int) std::lround (param (ParamIDs::takeLimit)));
+    const double beats = takeLimitSeconds[i] * getBpm() / 60.0;
+    return getQuantize().on ? std::max (1.0, std::round (beats)) : beats;   // quantized: on the closest beat
+}
+
+juce::File Vox2MidiProcessor::takesFolder()
+{
+    const auto custom = juce::SystemStats::getEnvironmentVariable ("V2M_TAKES_DIR", {});   // tests
+    auto dir = custom.isNotEmpty() ? juce::File (custom)
+                                   : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Vox2Midi").getChildFile ("Takes");
+    dir.createDirectory();
+    return dir;
+}
+
+void Vox2MidiProcessor::checkTakeLimit()
+{
+    if (take.getOrigin() < 0.0)
+        return;
+    const double cut = take.getOrigin() + getTakeLimitBeats();
+    if (beatClock.load() < cut)
+        return;
+
+    // Full: save what was played up to the limit, keep going in a new take.
+    const auto done = take.splitBefore (cut);
+    const auto q = getQuantize();
+    const auto stamp = juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H%M%S");
+    int saved = 0;
+    for (auto kind : { NoteKind::Melody, NoteKind::Chord, NoteKind::Beat })
+    {
+        const auto seq = done.toSequence (kind, false, q, cut);
+        if (seq.getNumEvents() == 0)
+            continue;
+        const juce::String kindName = kind == NoteKind::Beat ? "Beat" : kind == NoteKind::Chord ? "Chords" : "Melody";
+        const auto tmp = midifile::writeBeats (seq, getBpm(), "Vox2Midi " + kindName + " take " + stamp);
+        if (tmp.existsAsFile() && tmp.moveFileTo (takesFolder().getNonexistentChildFile (tmp.getFileNameWithoutExtension(), ".mid", false)))
+            ++saved;
+    }
+
+    const int i = juce::jlimit (0, 5, (int) std::lround (param (ParamIDs::takeLimit)));
+    autoSaveMessage = "The take reached " + takeLimitNames()[i] + ": "
+                    + (saved > 0 ? "saved to " + takesFolder().getFullPathName() + ", " : juce::String())
+                    + "a new take has started";
+    ++autoSaveCount;
 }
 
 // ---------------------------------------------------------------------------
@@ -203,12 +271,13 @@ BeatSettings Vox2MidiProcessor::getBeatSettings() const
 void Vox2MidiProcessor::updateClock (int numSamples, double& blockStartBeat, double& beatsPerSample)
 {
     std::optional<double> hostBpm, hostPpq;
-    bool hostPlaying = false;
+    bool hostPlaying = false, hostTransport = false;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
         {
             if (auto b = pos->getBpm()) hostBpm = *b;
             hostPlaying = pos->getIsPlaying();
+            hostTransport = wrapperType != wrapperType_Standalone;
             if (auto p = pos->getPpqPosition()) hostPpq = *p;
         }
 
@@ -219,18 +288,31 @@ void Vox2MidiProcessor::updateClock (int numSamples, double& blockStartBeat, dou
     const double bpm = juce::jlimit (20.0, 400.0, sync ? *hostBpm : (double) param (ParamIDs::bpm));
     effectiveBpm.store (bpm);
     syncedToHost.store (sync);
-    beatsPerSample = bpm / 60.0 / currentSampleRate;
+    hostControlled.store (hostTransport);
 
-    if (sync && hostPlaying && hostPpq.has_value())
+    // In a DAW the clock runs while the DAW plays; on its own, with Play/Stop.
+    const bool run = hostTransport ? hostPlaying : manualRun.load();
+    running.store (run);
+
+    if (run && ! wasRunning && ! hostTransport)
     {
-        // Put the take clock on the DAW's bar grid whenever the DAW starts or
-        // jumps, without ever moving it backwards: the next bar line, plus
-        // where the DAW is inside its bar.
+        // Starting again: from the next 4-bar line, so the loop starts at its top.
+        takeClock = std::ceil (takeClock / 16.0 - 1.0e-9) * 16.0;
+    }
+    wasRunning = run;
+
+    beatsPerSample = run ? bpm / 60.0 / currentSampleRate : 0.0;
+
+    if (run && sync && hostPlaying && hostPpq.has_value())
+    {
+        // Put the take clock on the DAW's grid whenever the DAW starts or
+        // jumps, without ever moving it backwards: the next 4-bar line, plus
+        // where the DAW is inside its 4 bars (so loop bar 1 = DAW bar 1).
         if (! followingHost || std::abs (*hostPpq - expectedHostPpq) > 0.05)
         {
-            const double phase = *hostPpq - std::floor (*hostPpq / 4.0) * 4.0;
-            double t = std::ceil (takeClock / 4.0 - 1.0e-9) * 4.0 + phase;
-            if (t < takeClock) t += 4.0;
+            const double phase = *hostPpq - std::floor (*hostPpq / 16.0) * 16.0;
+            double t = std::ceil (takeClock / 16.0 - 1.0e-9) * 16.0 + phase;
+            if (t < takeClock) t += 16.0;
             takeClock = t;
         }
         expectedHostPpq = *hostPpq + numSamples * beatsPerSample;
@@ -242,6 +324,39 @@ void Vox2MidiProcessor::updateClock (int numSamples, double& blockStartBeat, dou
     blockStartBeat = takeClock;
     takeClock += numSamples * beatsPerSample;
     beatClock.store (takeClock);
+}
+
+// Mono mix of the inputs. A channel far quieter than the loudest one (an
+// interface with the mic on input 1 and nothing on input 2) is left out, so
+// it doesn't halve the level the gates see.
+void Vox2MidiProcessor::mixToMono (const juce::AudioBuffer<float>& buffer, int numIn, int start, int n)
+{
+    auto* m = mono.getWritePointer (0);
+    numIn = std::min (numIn, buffer.getNumChannels());
+    if (numIn <= 0)
+    {
+        juce::FloatVectorOperations::clear (m, n);
+        return;
+    }
+
+    std::array<float, 8> rms {};
+    float loudest = 0.0f;
+    for (int ch = 0; ch < std::min (numIn, 8); ++ch)
+    {
+        rms[(size_t) ch] = buffer.getRMSLevel (ch, start, n);
+        loudest = std::max (loudest, rms[(size_t) ch]);
+    }
+
+    int used = 0;
+    juce::FloatVectorOperations::clear (m, n);
+    for (int ch = 0; ch < std::min (numIn, 8); ++ch)
+        if (rms[(size_t) ch] >= loudest * 0.125f)   // within 18 dB of the loudest
+        {
+            juce::FloatVectorOperations::add (m, buffer.getReadPointer (ch, start), n);
+            ++used;
+        }
+    if (used > 1)
+        juce::FloatVectorOperations::multiply (m, 1.0f / (float) used, n);
 }
 
 void Vox2MidiProcessor::renderClick (juce::AudioBuffer<float>& buffer, double blockStartBeat, double beatsPerSample)
@@ -302,18 +417,8 @@ void Vox2MidiProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     for (int start = 0; start < numSamples;)
     {
         const int n = std::min (numSamples - start, mono.getNumSamples());
+        mixToMono (buffer, numIn, start, n);
         auto* m = mono.getWritePointer (0);
-
-        if (numIn <= 0)
-            juce::FloatVectorOperations::clear (m, n);
-        else
-        {
-            juce::FloatVectorOperations::copy (m, buffer.getReadPointer (0, start), n);
-            for (int ch = 1; ch < numIn; ++ch)
-                juce::FloatVectorOperations::add (m, buffer.getReadPointer (ch, start), n);
-            if (numIn > 1)
-                juce::FloatVectorOperations::multiply (m, 1.0f / (float) numIn, n);
-        }
 
         const double chunkStartBeat = blockStartBeat + start * beatsPerSample;
         juce::MidiBuffer chunk;
@@ -322,7 +427,7 @@ void Vox2MidiProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         else if (mode == Mode::Chord)
         {
             chord.process (m, n, chunk, chordSettings);
-            for (int i = 0; i < chord.getNumChanges(); ++i)
+            for (int i = 0; isRunning() && i < chord.getNumChanges(); ++i)
             {
                 const auto& c = chord.getChange (i);
                 TakeEvent e;
@@ -337,7 +442,8 @@ void Vox2MidiProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         else
         {
             beat.process (m, n, chunk, beatSettings);
-            pushBeatHits (chunk, beatSettings, chunkStartBeat, beatsPerSample);
+            if (isRunning() && beatSettings.trainSlot < 0)
+                recordHits (chunk, beatSettings, chunkStartBeat, beatsPerSample);
         }
 
         midi.addEvents (chunk, 0, n, start);
@@ -345,6 +451,10 @@ void Vox2MidiProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     }
 
     pushTakeEvents (midi, mode, beatSettings, blockStartBeat, beatsPerSample);
+
+    // The beat loop plays after the take has been fed: it's playback, not playing.
+    runLoop (midi, numSamples, beatSettings, blockStartBeat, beatsPerSample);
+    samplesDone += numSamples;
 
     if (param (ParamIDs::passThrough) < 0.5f)
         buffer.clear();
@@ -385,6 +495,8 @@ void Vox2MidiProcessor::pushTakeEvents (const juce::MidiBuffer& midi, Mode mode,
 
         if (msg.isNoteOn())
         {
+            if (! isRunning())
+                continue;   // stopped: live MIDI only, nothing is recorded
             if (mode == Mode::Beat)
             {
                 if (s.trainSlot >= 0)
@@ -408,42 +520,99 @@ void Vox2MidiProcessor::drainTake()
     const auto scope = takeFifo.read (takeFifo.getNumReady());
     for (int i = 0; i < scope.blockSize1; ++i) take.apply (takeBuffer[(size_t) (scope.startIndex1 + i)]);
     for (int i = 0; i < scope.blockSize2; ++i) take.apply (takeBuffer[(size_t) (scope.startIndex2 + i)]);
+    checkTakeLimit();
 }
 
 // ---------------------------------------------------------------------------
-// Beat hits for the loop view
+// Beat loop
 // ---------------------------------------------------------------------------
-void Vox2MidiProcessor::pushBeatHits (const juce::MidiBuffer& chunk, const BeatSettings& s,
-                                      double chunkStartBeat, double beatsPerSample)
+void Vox2MidiProcessor::recordHits (const juce::MidiBuffer& chunk, const BeatSettings& s,
+                                    double chunkStartBeat, double beatsPerSample)
 {
+    const bool overdub = param (ParamIDs::seqOverdub) > 0.5f;
+    loop.setBars (param (ParamIDs::seqBars) > 0.5f ? 4 : 2);
     for (const auto meta : chunk)
     {
         const auto msg = meta.getMessage();
         if (! msg.isNoteOn())
             continue;
-
-        int slot = -1;
-        for (int i = 0; i < kNumDrumSlots && slot < 0; ++i)
+        for (int i = 0; i < kNumDrumSlots; ++i)
             if (s.notes[(size_t) i] == msg.getNoteNumber())
-                slot = i;
-        if (slot < 0)
-            continue;
-
-        const auto scope = hitFifo.write (1);
-        if (scope.blockSize1 + scope.blockSize2 == 0)
-            return; // editor closed or not keeping up: drop
-        hitBuffer[(size_t) (scope.blockSize1 > 0 ? scope.startIndex1 : scope.startIndex2)]
-            = { slot, msg.getFloatVelocity(), chunkStartBeat + meta.samplePosition * beatsPerSample };
+            {
+                loop.record (chunkStartBeat + meta.samplePosition * beatsPerSample, i, msg.getVelocity(), overdub);
+                break;
+            }
     }
 }
 
-int Vox2MidiProcessor::popBeatHits (BeatHit* dest, int maxHits)
+void Vox2MidiProcessor::flushLoopNotes (juce::MidiBuffer& midi, int numSamples, bool all)
 {
-    const auto scope = hitFifo.read (std::min (maxHits, hitFifo.getNumReady()));
-    int n = 0;
-    for (int i = 0; i < scope.blockSize1; ++i) dest[n++] = hitBuffer[(size_t) (scope.startIndex1 + i)];
-    for (int i = 0; i < scope.blockSize2; ++i) dest[n++] = hitBuffer[(size_t) (scope.startIndex2 + i)];
-    return n;
+    for (int i = 0; i < numLoopOffs;)
+    {
+        const auto& o = loopOffs[(size_t) i];
+        if (all || o.time < samplesDone + numSamples)
+        {
+            midi.addEvent (juce::MidiMessage::noteOff (o.channel, o.note),
+                           all ? 0 : (int) juce::jlimit<juce::int64> (0, numSamples - 1, o.time - samplesDone));
+            loopOffs[(size_t) i] = loopOffs[(size_t) --numLoopOffs];
+        }
+        else
+            ++i;
+    }
+}
+
+void Vox2MidiProcessor::runLoop (juce::MidiBuffer& midi, int numSamples, const BeatSettings& s,
+                                 double blockStartBeat, double beatsPerSample)
+{
+    if (seqClearRequest.exchange (false))
+        loop.clear();
+    loop.setBars (param (ParamIDs::seqBars) > 0.5f ? 4 : 2);
+
+    const bool active = isRunning() && getMode() == Mode::Beat && s.trainSlot < 0;
+    if (! active)
+        flushLoopNotes (midi, numSamples, true);
+    else
+    {
+        const double blockEnd = blockStartBeat + numSamples * beatsPerSample;
+        const bool refresh = param (ParamIDs::seqRefresh) > 0.5f;
+        loop.advance (blockStartBeat, blockEnd, refresh);
+
+        if (param (ParamIDs::seqPlay) > 0.5f && beatsPerSample > 0.0)
+        {
+            const auto q = getQuantize();
+            const auto length = std::max<juce::int64> (1, (juce::int64) (s.noteLengthMs * 0.001 * currentSampleRate));
+            loop.forEachPlayback (blockStartBeat, blockEnd, refresh, q.on ? q.grid : 0.0, [&] (double t, int lane, int velocity)
+            {
+                if (lane < 0 || lane >= kNumDrumSlots) return;
+                if (s.anySlot >= 0 && lane != s.anySlot) return;   // "Any": the other pads are muted
+                const int note = s.notes[(size_t) lane];
+                const int pos = juce::jlimit (0, numSamples - 1, (int) ((t - blockStartBeat) / beatsPerSample));
+
+                for (int i = 0; i < numLoopOffs; ++i)   // same note still ringing: end it first
+                    if (loopOffs[(size_t) i].note == note)
+                    {
+                        midi.addEvent (juce::MidiMessage::noteOff (s.channel, note), pos);
+                        loopOffs[(size_t) i] = loopOffs[(size_t) --numLoopOffs];
+                        break;
+                    }
+                midi.addEvent (juce::MidiMessage::noteOn (s.channel, note, (juce::uint8) juce::jlimit (1, 127, velocity)), pos);
+                if (numLoopOffs < (int) loopOffs.size())
+                    loopOffs[(size_t) numLoopOffs++] = { samplesDone + pos + length, note, s.channel };
+            });
+        }
+        flushLoopNotes (midi, numSamples, false);
+    }
+
+    // A copy for the UI (skipped if the UI is reading it right now).
+    const juce::SpinLock::ScopedTryLockType sl (patternLock);
+    if (sl.isLocked())
+        patternCopy = loop.pattern();
+}
+
+void Vox2MidiProcessor::copyPattern (SeqPattern& dest)
+{
+    const juce::SpinLock::ScopedLockType sl (patternLock);
+    dest = patternCopy;
 }
 
 // ---------------------------------------------------------------------------
