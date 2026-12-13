@@ -37,6 +37,7 @@ ConversionResult convertAudioFile (const ConversionRequest& req, std::atomic<flo
     }
 
     MelodyEngine melody;
+    ChordEngine chord;
     BeatEngine beat;
     DrumModel model;
     model.data = req.drumModel;
@@ -44,13 +45,22 @@ ConversionResult convertAudioFile (const ConversionRequest& req, std::atomic<flo
     auto beatSettings = req.beat;
     beatSettings.trainSlot = -1;
 
-    if (req.beatMode) beat.prepare (sr, &model);
-    else              melody.prepare (sr);
+    const bool beatMode = req.kind == NoteKind::Beat, chordMode = req.kind == NoteKind::Chord;
+    if (beatMode)       beat.prepare (sr, &model);
+    else if (chordMode) chord.prepare (sr);
+    else                melody.prepare (sr);
+
+    juce::MidiBuffer midi;
+    auto runEngine = [&] (const float* x, int n)
+    {
+        if (beatMode)       beat.process (x, n, midi, beatSettings);
+        else if (chordMode) chord.process (x, n, midi, req.chord);
+        else                melody.process (x, n, midi, req.melody);
+    };
 
     constexpr int block = 1024;
     juce::AudioBuffer<float> buf (channels, block);
     std::vector<float> mono (block);
-    juce::MidiBuffer midi;
     juce::MidiMessageSequence seq;
 
     auto collect = [&] (juce::int64 offset)
@@ -73,8 +83,7 @@ ConversionResult convertAudioFile (const ConversionRequest& req, std::atomic<flo
         for (int ch = 0; ch < channels; ++ch)
             juce::FloatVectorOperations::addWithMultiply (mono.data(), buf.getReadPointer (ch), 1.0f / (float) channels, n);
 
-        if (req.beatMode) beat.process (mono.data(), n, midi, beatSettings);
-        else              melody.process (mono.data(), n, midi, req.melody);
+        runEngine (mono.data(), n);
         collect (pos);
 
         if (progress != nullptr)
@@ -86,26 +95,27 @@ ConversionResult convertAudioFile (const ConversionRequest& req, std::atomic<flo
     juce::int64 pos = total;
     for (int i = 0; i < (int) (sr * 0.5) / block + 1; ++i, pos += block)
     {
-        if (req.beatMode) beat.process (silence.data(), block, midi, beatSettings);
-        else              melody.process (silence.data(), block, midi, req.melody);
+        runEngine (silence.data(), block);
         collect (pos);
     }
-    if (req.beatMode) beat.allNotesOff (midi, 0);
-    else              melody.allNotesOff (midi, 0);
+    if (beatMode)       beat.allNotesOff (midi, 0);
+    else if (chordMode) chord.allNotesOff (midi, 0);
+    else                melody.allNotesOff (midi, 0);
     collect (pos);
 
     result.numNotes = midifile::countNotes (seq);
     if (result.numNotes == 0)
     {
-        result.message = req.beatMode ? "No hits found. Try lowering the Gate or raising Sensitivity."
-                                      : "No notes found. Try lowering the Gate or Pitch Confidence.";
+        result.message = beatMode  ? "No hits found. Try lowering the Gate or raising Sensitivity."
+                       : chordMode ? "No chords found. Try lowering the Gate or Match."
+                                   : "No notes found. Try lowering the Gate or Pitch Confidence.";
         return result;
     }
 
-    const auto name = req.audioFile.getFileNameWithoutExtension() + (req.beatMode ? " (Beat)" : " (Melody)");
+    const auto name = req.audioFile.getFileNameWithoutExtension() + (beatMode ? " (Beat)" : chordMode ? " (Chords)" : " (Melody)");
     result.midiFile = midifile::write (seq, req.bpm, name);
     result.ok = result.midiFile.existsAsFile();
-    result.message = result.ok ? juce::String (result.numNotes) + (req.beatMode ? " hits" : " notes") + " from "
+    result.message = result.ok ? juce::String (result.numNotes) + (beatMode ? " hits" : " notes") + " from "
                                      + juce::String (result.seconds, 1) + " s of audio"
                                : juce::String ("Couldn't write the MIDI file");
     return result;

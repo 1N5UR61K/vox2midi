@@ -18,11 +18,23 @@ int countNotes (const juce::MidiMessageSequence& sequence)
     return n;
 }
 
+static juce::File writeTicks (const juce::MidiMessageSequence& sequence, double bpm, const juce::String& baseName, double ticksPerUnit);
+
 juce::File write (const juce::MidiMessageSequence& sequence, double bpm, const juce::String& baseName)
 {
-    constexpr int ppq = 960;
     bpm = juce::jlimit (20.0, 400.0, bpm > 0 ? bpm : 120.0);
-    const double ticksPerSecond = ppq * bpm / 60.0;
+    return writeTicks (sequence, bpm, baseName, 960.0 * bpm / 60.0);
+}
+
+juce::File writeBeats (const juce::MidiMessageSequence& sequence, double bpm, const juce::String& baseName)
+{
+    bpm = juce::jlimit (20.0, 400.0, bpm > 0 ? bpm : 120.0);
+    return writeTicks (sequence, bpm, baseName, 960.0);
+}
+
+static juce::File writeTicks (const juce::MidiMessageSequence& sequence, double bpm, const juce::String& baseName, double ticksPerUnit)
+{
+    constexpr int ppq = 960;
 
     juce::MidiMessageSequence track;
     track.addEvent (juce::MidiMessage::textMetaEvent (3, baseName), 0.0);
@@ -32,7 +44,7 @@ juce::File write (const juce::MidiMessageSequence& sequence, double bpm, const j
     for (auto* e : sequence)
     {
         auto m = e->message;
-        m.setTimeStamp (std::round (std::max (0.0, m.getTimeStamp()) * ticksPerSecond));
+        m.setTimeStamp (std::round (std::max (0.0, m.getTimeStamp()) * ticksPerUnit));
         track.addEvent (m);
     }
     track.updateMatchedPairs();

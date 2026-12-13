@@ -13,6 +13,7 @@ inline const juce::Colour text      { 0xffe9ebf2 };
 inline const juce::Colour dim       { 0xff8a90a3 };
 inline const juce::Colour melody    { 0xff35e0c4 };
 inline const juce::Colour beat      { 0xffff8a3d };
+inline const juce::Colour chord     { 0xffb48cff };
 inline const juce::Colour rec       { 0xffff4d5e };
 
 inline juce::Font font (float size, bool bold = false)

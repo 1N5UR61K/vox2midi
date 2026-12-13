@@ -3,9 +3,10 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "PluginProcessor.h"
 #include "ui/Theme.h"
-#include "ui/PitchView.h"
 #include "ui/DrumPad.h"
 #include "ui/BeatSequencer.h"
+#include "ui/TakeView.h"
+#include "ui/TempoBar.h"
 
 namespace v2m
 {
@@ -28,12 +29,15 @@ private:
     std::unique_ptr<SliderAttachment> attachment;
 };
 
-// A tile you can drag into a DAW to drop the generated .mid file.
-class MidiDragTile : public juce::Component
+// A tile you drag into a DAW (or onto the desktop) to drop a .mid file.
+// The file is made when the drag starts, so it always has the latest notes.
+class MidiDragTile : public juce::Component,
+                     public juce::SettableTooltipClient
 {
 public:
-    void setFile (const juce::File&);
-    juce::File getFile() const { return file; }
+    std::function<juce::File()> makeFile;
+
+    void setText (const juce::String& main, const juce::String& sub, bool ready);
     void setAccent (juce::Colour c) { accent = c; repaint(); }
 
     void paint (juce::Graphics&) override;
@@ -41,8 +45,8 @@ public:
     void mouseUp (const juce::MouseEvent&) override { dragging = false; }
 
 private:
-    juce::File file;
-    bool dragging = false;
+    juce::String mainText, subText;
+    bool ready = false, dragging = false;
     juce::Colour accent = theme::melody;
 };
 
@@ -59,14 +63,15 @@ public:
 private:
     void timerCallback() override;
     void updateMode();
+    void updateTakeTools();
     void loadAudio();
     void convert();
-    void toggleRecording();
-    void saveMidiAs();
+    void saveFile (const juce::File& source);
+    void clearTake();
     void setStatus (const juce::String&, bool error = false);
     int sidePanelWidth() const;
 
-    static constexpr int kMinWidth = 920, kMinHeight = 620, kMaxWidth = 2400, kMaxHeight = 1600;
+    static constexpr int kMinWidth = 920, kMinHeight = 700, kMaxWidth = 2400, kMaxHeight = 1600;
     static constexpr const char* kWidthProp  = "editorWidth";
     static constexpr const char* kHeightProp = "editorHeight";
 
@@ -76,21 +81,30 @@ private:
     Mode shownMode = Mode::Melody;
 
     // Header
-    juce::TextButton melodyButton { "MELODY" }, beatButton { "BEAT" };
-    juce::Slider melodyChannel, beatChannel;
+    juce::TextButton melodyButton { "MELODY" }, chordButton { "CHORD" }, beatButton { "BEAT" };
+    juce::Slider melodyChannel, chordChannel, beatChannel;
     juce::Label channelLabel;
     juce::ToggleButton passThrough { "Monitor audio" };
-    std::unique_ptr<SliderAttachment> melodyChannelAtt, beatChannelAtt;
+    std::unique_ptr<SliderAttachment> melodyChannelAtt, chordChannelAtt, beatChannelAtt;
     std::unique_ptr<ButtonAttachment> passThroughAtt;
 
-    // Melody page
-    PitchView pitchView;
+    // Tempo strip + the take's tools
+    TempoBar tempoBar;
+    juce::TextButton clearTakeButton { "Clear" }, saveTakeButton { "Save .mid..." };
+    MidiDragTile takeTile;
+    int shownTakeCount = -1, shownTakeSelected = -1;
+
+    // The take (all modes)
+    TakeView takeView;
+
+    // Melody settings
     Knob mGate, mConf, mStability, mRelease, mOctave, mBendRange;
-    juce::ComboBox keyBox, scaleBox;
-    juce::Label keyLabel, scaleLabel;
     juce::ToggleButton bendToggle { "Pitch bend" };
-    std::unique_ptr<ComboAttachment> keyAtt, scaleAtt;
     std::unique_ptr<ButtonAttachment> bendAtt;
+
+    // Chord settings
+    Knob cGate, cMatch, cStability, cRelease, cOctave;
+    juce::Label chordHint;
 
     // Beat page
     std::vector<std::unique_ptr<DrumPad>> pads;
@@ -101,16 +115,15 @@ private:
     std::array<int, kNumDrumSlots> seenHits {};
 
     // Shared
-    juce::ToggleButton dynVelToggle { "Dynamic velocity" }, dynVelToggleBeat { "Dynamic velocity" };
-    Knob velocityKnob, velocityKnobBeat;
-    std::unique_ptr<ButtonAttachment> dynVelAtt, dynVelAttBeat;
+    juce::ToggleButton dynVelToggle { "Dynamic velocity" }, dynVelToggleChord { "Dynamic velocity" }, dynVelToggleBeat { "Dynamic velocity" };
+    Knob velocityKnob, velocityKnobChord, velocityKnobBeat;
+    std::unique_ptr<ButtonAttachment> dynVelAtt, dynVelAttChord, dynVelAttBeat;
 
-    // Footer: file conversion + recording
-    juce::TextButton loadButton { "Load audio..." }, convertButton { "Convert to MIDI" };
-    juce::TextButton recordButton { "Record" }, saveButton { "Save .mid..." };
-    juce::Label fileLabel, statusLabel, headAudio, headLive, headResult;
+    // Footer: audio file -> MIDI
+    juce::TextButton loadButton { "Load audio..." }, convertButton { "Convert" }, saveButton { "Save .mid..." };
+    juce::Label fileLabel, statusLabel, headAudio;
     MidiDragTile dragTile;
-    juce::File audioFile;
+    juce::File audioFile, convertedFile;
     std::unique_ptr<juce::FileChooser> chooser;
     std::shared_ptr<std::atomic<float>> convertProgress;
     bool converting = false;

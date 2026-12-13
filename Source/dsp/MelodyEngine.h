@@ -7,7 +7,6 @@
 #include <algorithm>
 #include "Biquad.h"
 #include "YinPitch.h"
-#include "Scales.h"
 
 namespace v2m
 {
@@ -19,8 +18,6 @@ struct MelodySettings
     float stabilityMs     = 20.0f;  // a pitch must hold this long before it triggers
     float releaseMs       = 60.0f;  // how long the voice may drop out before note-off
     int   octave          = 0;
-    int   key             = 0;
-    int   scale           = 0;      // index into scales::all()
     bool  pitchBend       = false;
     int   bendRange       = 2;      // semitones, must match the receiving synth
     bool  dynamicVelocity = true;
@@ -154,7 +151,7 @@ private:
 
         if (spread <= 0.6f)
         {
-            const int target = scales::snap (median, s.key, s.scale);
+            const int target = juce::jlimit (0, 127, (int) std::lround (median));
 
             if (activeNote < 0)
             {

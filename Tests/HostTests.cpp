@@ -6,6 +6,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "OfflineConverter.h"
 #include "TestSignals.h"
+#include <set>
 
 using namespace testsig;
 
@@ -45,6 +46,48 @@ std::vector<float> makeBeat (double sr)
     }
     addNoiseFloor (a, 0.002f, rng);
     return a;
+}
+
+// C, Am, F, G7 as string-like tones, ~1 s each.
+const std::vector<std::vector<int>> chordProgression { { 48, 55, 60, 64 }, { 45, 52, 57, 60, 64 }, { 41, 48, 53, 57, 60 }, { 43, 47, 50, 53, 59 } };
+
+std::vector<float> makeChordAudio (double sr)
+{
+    juce::Random rng (13);
+    std::vector<float> a ((size_t) (sr * (1.1 * (double) chordProgression.size() + 0.5)), 0.0f);
+    for (size_t i = 0; i < chordProgression.size(); ++i)
+        for (auto n : chordProgression[i])
+            addTone (a, sr, 0.1 + 1.1 * (double) i, 0.95, n, 0.12f, rng);
+    addNoiseFloor (a, 0.001f, rng);
+    return a;
+}
+
+// The pitch classes of each group of notes that start together.
+std::vector<std::set<int>> chordGroups (const juce::MidiMessageSequence& seq)
+{
+    std::vector<std::set<int>> groups;
+    double last = -1.0;
+    for (auto* e : seq)
+        if (e->message.isNoteOn())
+        {
+            if (groups.empty() || e->message.getTimeStamp() - last > 0.01)
+                groups.push_back ({});
+            last = e->message.getTimeStamp();
+            groups.back().insert (e->message.getNoteNumber() % 12);
+        }
+    return groups;
+}
+
+std::vector<std::set<int>> wantedChordGroups()
+{
+    std::vector<std::set<int>> want;
+    for (auto& c : chordProgression)
+    {
+        std::set<int> s;
+        for (auto n : c) s.insert (n % 12);
+        want.push_back (s);
+    }
+    return want;
 }
 
 juce::File writeWav (const std::vector<float>& a, double sr, const juce::String& name)
@@ -104,11 +147,25 @@ void testOfflineConverter()
     {
         v2m::ConversionRequest req;
         req.audioFile = writeWav (makeBeat (sr), sr, "v2m_test_beat.wav");
-        req.beatMode = true;
+        req.kind = v2m::NoteKind::Beat;
         auto res = v2m::convertAudioFile (req);
         check (res.ok, "beat conversion: " + res.message);
         auto notes = noteOnsInMidiFile (res.midiFile);
         check (notes == drumNotes(), "beat .mid notes: " + join (notes));
+    }
+    {
+        v2m::ConversionRequest req;
+        req.audioFile = writeWav (makeChordAudio (sr), sr, "v2m_test_chords.wav");
+        req.kind = v2m::NoteKind::Chord;
+        auto res = v2m::convertAudioFile (req);
+        check (res.ok, "chord conversion: " + res.message);
+        juce::MidiFile mf;
+        juce::FileInputStream in (res.midiFile);
+        juce::MidiMessageSequence all;
+        if (in.openedOk() && mf.readFrom (in))
+            for (int t = 0; t < mf.getNumTracks(); ++t) all.addSequence (*mf.getTrack (t), 0.0);
+        all.sort();
+        check (chordGroups (all) == wantedChordGroups(), "chord .mid: C Am F G7 (" + juce::String ((int) chordGroups (all).size()) + " chords)");
     }
 }
 
@@ -180,11 +237,73 @@ void testVst3 (const juce::String& path)
     check (melody == melodyNotes, "melody mode notes: " + join (melody));
     check (channel == 1, "melody on MIDI channel 1");
 
-    setParamByName (*plugin, "Mode", 1.0f);
+    setParamByName (*plugin, "Mode", 0.5f);   // Melody, Beat, Chord
     // Let the mode switch take effect on the next block
     auto beat = runThroughPlugin (*plugin, makeBeat (sr), channel);
     check (beat == drumNotes(), "beat mode notes: " + join (beat));
     check (channel == 10, "beat on MIDI channel 10");
+
+    // Chord mode
+    {
+        setParamByName (*plugin, "Mode", 1.0f);
+        const int block = 512;
+        const auto audio = makeChordAudio (sr);
+        juce::AudioBuffer<float> buf (2, block);
+        juce::MidiBuffer midi;
+        juce::MidiMessageSequence seq;
+        for (size_t start = 0; start < audio.size(); start += block)
+        {
+            const int n = (int) std::min<size_t> (block, audio.size() - start);
+            buf.clear();
+            for (int ch = 0; ch < 2; ++ch) buf.copyFrom (ch, 0, audio.data() + start, n);
+            midi.clear();
+            juce::AudioBuffer<float> view (buf.getArrayOfWritePointers(), 2, n);
+            plugin->processBlock (view, midi);
+            for (const auto m : midi)
+            {
+                auto msg = m.getMessage();
+                msg.setTimeStamp ((double) (start + (size_t) m.samplePosition) / sr);
+                seq.addEvent (msg);
+            }
+        }
+        check (chordGroups (seq) == wantedChordGroups(), "chord mode: C Am F G7 (" + juce::String ((int) chordGroups (seq).size()) + " chords)");
+        setParamByName (*plugin, "Mode", 0.5f);
+        runThroughPlugin (*plugin, std::vector<float> ((size_t) sr / 2, 0.0f), channel); // back to beat mode
+    }
+
+    // Metronome: with the input muted, the output is only the click, once per
+    // beat at the tempo (100 BPM = every 0.6 s), with no host to follow.
+    {
+        setParamByName (*plugin, "Audio Pass-Through", 0.0f);
+        setParamByName (*plugin, "Click", 1.0f);
+        setParamByName (*plugin, "Tempo", (100.0f - 20.0f) / 280.0f);
+        const int block = 480;
+        juce::AudioBuffer<float> buf (2, block);
+        juce::MidiBuffer midi;
+        std::vector<double> onsets;
+        bool loud = false;
+        for (int b = 0; b < (int) (sr * 3.0) / block; ++b)
+        {
+            buf.clear();
+            midi.clear();
+            plugin->processBlock (buf, midi);
+            for (int i = 0; i < block; ++i)
+            {
+                const bool now = std::abs (buf.getSample (0, i)) > 0.02f;
+                if (now && ! loud) onsets.push_back ((b * block + i) / sr);
+                if (now) loud = true;
+                else if (loud && i % 64 == 0 && buf.getMagnitude (0, i, std::min (64, block - i)) < 0.001f) loud = false;
+            }
+        }
+        bool even = onsets.size() >= 4;
+        for (size_t i = 1; i < onsets.size(); ++i)
+            even = even && std::abs ((onsets[i] - onsets[i - 1]) - 0.6) < 0.01;
+        juce::String got;
+        for (auto t : onsets) got << juce::String (t, 3) << " ";
+        check (even, "click every 0.6 s at 100 BPM: " + got);
+        setParamByName (*plugin, "Click", 0.0f);
+        setParamByName (*plugin, "Audio Pass-Through", 1.0f);
+    }
 
     // State round trip keeps the mode
     juce::MemoryBlock state;

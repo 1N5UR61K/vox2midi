@@ -4,12 +4,17 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include "dsp/MelodyEngine.h"
 #include "dsp/BeatEngine.h"
+#include "dsp/ChordEngine.h"
+#include "dsp/WoodClick.h"
+#include "dsp/NoteLengths.h"
+#include "Take.h"
 #include "WinVirtualMidi.h"
 
 namespace v2m
 {
 
-enum class Mode { Melody = 0, Beat = 1 };
+// Parameter values (kept in this order so older saved states still load).
+enum class Mode { Melody = 0, Beat = 1, Chord = 2 };
 
 namespace ParamIDs
 {
@@ -24,10 +29,15 @@ namespace ParamIDs
     inline constexpr const char* mStability = "mStability";
     inline constexpr const char* mRelease   = "mRelease";
     inline constexpr const char* mOctave    = "mOctave";
-    inline constexpr const char* mKey       = "mKey";
-    inline constexpr const char* mScale     = "mScale";
     inline constexpr const char* mBend      = "mBend";
     inline constexpr const char* mBendRange = "mBendRange";
+
+    inline constexpr const char* cGate      = "cGate";
+    inline constexpr const char* cMatch     = "cMatch";
+    inline constexpr const char* cStability = "cStability";
+    inline constexpr const char* cRelease   = "cRelease";
+    inline constexpr const char* cOctave    = "cOctave";
+    inline constexpr const char* cChannel   = "cChannel";
 
     inline constexpr const char* bGate      = "bGate";
     inline constexpr const char* bSens      = "bSens";
@@ -35,6 +45,12 @@ namespace ParamIDs
     inline constexpr const char* bLength    = "bLength";
     inline constexpr const char* bChannel   = "bChannel";
     inline juce::String bNote (int slot) { return "bNote" + juce::String (slot); }
+
+    inline constexpr const char* bpm        = "bpm";
+    inline constexpr const char* sync       = "sync";
+    inline constexpr const char* click      = "click";
+    inline constexpr const char* quantize   = "quantize";
+    inline constexpr const char* qGrid      = "qGrid";
 }
 
 class Vox2MidiProcessor : public juce::AudioProcessor,
@@ -74,9 +90,11 @@ public:
     Mode getMode() const;
     void setMode (Mode);
     MelodySettings getMelodySettings() const;
+    ChordSettings getChordSettings() const;
     BeatSettings getBeatSettings() const;
 
     MelodyEngine& getMelodyEngine() { return melody; }
+    ChordEngine&  getChordEngine()  { return chord; }
     BeatEngine&   getBeatEngine()   { return beat; }
 
     DrumModel& getDrumModel() { return drumModel; }
@@ -84,52 +102,62 @@ public:
     void clearTraining (int slot); // -1 = all
 
     std::atomic<int> trainSlot { -1 };
-    double getHostBpm() const { return hostBpm.load(); }
 
-    // Beat hits for the editor's sequencer view (audio thread -> FIFO -> message thread).
-    // Positions are in quarter-note beats: the DAW's song position while it plays,
-    // otherwise a free-running clock at the current tempo.
-    struct BeatHit { int slot; float velocity; double beat; };
-    int popBeatHits (BeatHit* dest, int maxHits);
+    // ---- Tempo ---------------------------------------------------------------
+    double getBpm() const { return effectiveBpm.load(); }   // the tempo in use (host's when synced)
+    bool isSyncedToHost() const { return syncedToHost.load(); }
+    bool hostHasTempo() const { return hostTempoSeen.load(); }
+    void setBpm (double);                                   // the tempo used when not synced
+    Quantize getQuantize() const;
+
+    // Take clock, in quarter-note beats: follows the DAW's bar grid while it
+    // plays (when synced), otherwise runs freely at the tempo. Never goes back.
     double getBeatClock() const { return beatClock.load(); }
 
-    // Live recording of the generated MIDI (drag it out when done).
-    void startRecording();
-    juce::File stopRecording(); // returns the written .mid (or an invalid File if empty)
-    bool isRecording() const { return recording.load(); }
-    double getRecordingSeconds() const;
+    // ---- The take: every note played, kept until cleared ---------------------
+    Take& getTake() { return take; }
+    void drainTake();   // message thread: moves new notes from the audio thread into the take
+
+    // Beat hits for the loop view (audio thread -> FIFO -> message thread).
+    struct BeatHit { int slot; float velocity; double beat; };
+    int popBeatHits (BeatHit* dest, int maxHits);
 
     bool hasVirtualMidiOut() const { return virtualOut != nullptr || winVirtualOut != nullptr; }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
 private:
-    void timerCallback() override;
-    void drainRecordFifo();
+    void timerCallback() override { drainTake(); }
+    void updateClock (int numSamples, double& blockStartBeat, double& beatsPerSample);
+    void renderClick (juce::AudioBuffer<float>&, double blockStartBeat, double beatsPerSample);
+    void pushTakeEvents (const juce::MidiBuffer&, Mode, const BeatSettings&, double blockStartBeat, double beatsPerSample);
+    void pushTakeEvent (const TakeEvent&);
+    void pushBeatHits (const juce::MidiBuffer& chunk, const BeatSettings&, double chunkStartBeat, double beatsPerSample);
+    float param (const char* id) const { return apvts.getRawParameterValue (id)->load(); }
 
     MelodyEngine melody;
+    ChordEngine chord;
     BeatEngine beat;
     DrumModel drumModel;
+    WoodClick click;
 
     juce::AudioBuffer<float> mono;
     double currentSampleRate = 44100.0;
     int lastMode = -1;
-    std::atomic<double> hostBpm { 120.0 };
 
-    void pushBeatHits (const juce::MidiBuffer& chunk, const BeatSettings&, double chunkStartBeat, double beatsPerSample);
+    // Tempo and clock
+    std::atomic<double> effectiveBpm { 120.0 }, beatClock { 0.0 };
+    std::atomic<bool> syncedToHost { false }, hostTempoSeen { false };
+    double takeClock = 0.0, expectedHostPpq = 0.0;
+    bool followingHost = false;
+
+    // Audio thread -> message thread
+    juce::AbstractFifo takeFifo { 4096 };
+    std::vector<TakeEvent> takeBuffer = std::vector<TakeEvent> (4096);
+    Take take;
+
     juce::AbstractFifo hitFifo { 512 };
     std::array<BeatHit, 512> hitBuffer {};
-    std::atomic<double> beatClock { 0.0 };
-    double freeRunningBeats = 0.0;
-
-    // Recording: audio thread -> FIFO -> message thread
-    struct RecEvent { juce::int64 time; juce::uint8 bytes[3]; int size; };
-    juce::AbstractFifo recFifo { 4096 };
-    std::vector<RecEvent> recBuffer = std::vector<RecEvent> (4096);
-    std::atomic<bool> recording { false };
-    std::atomic<juce::int64> recSamplePos { 0 };
-    juce::MidiMessageSequence recSequence; // timestamps in seconds
-    std::array<std::array<bool, 128>, 16> recHeld {};
 
     std::unique_ptr<juce::MidiOutput> virtualOut;
     std::unique_ptr<WinVirtualMidiPort> winVirtualOut;

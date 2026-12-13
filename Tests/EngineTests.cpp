@@ -3,6 +3,10 @@
 #include <juce_dsp/juce_dsp.h>
 #include "dsp/MelodyEngine.h"
 #include "dsp/BeatEngine.h"
+#include "dsp/ChordEngine.h"
+#include "Take.h"
+#include "MidiFileUtils.h"
+#include <set>
 #include "TestSignals.h"
 
 using namespace testsig;
@@ -74,14 +78,6 @@ void testMelody (double sr)
     for (auto& e : ev) offs += e.on ? 0 : 1;
     check (offs == (int) ons.size(), "every note-on has a note-off");
     check (firstLatency >= 0 && firstLatency < 0.08, "first-note latency " + juce::String (firstLatency * 1000.0, 1) + " ms");
-}
-
-void testScaleSnap()
-{
-    std::cout << "Scale snapping\n";
-    check (scales::snap (61.4f, 0, 1) == 62, "61.4 in C major -> D (62)");
-    check (scales::snap (61.4f, 0, 0) == 61, "61.4 chromatic -> C# (61)");
-    check (scales::snap (63.2f, 9, 5) == 64, "63.2 in A minor pentatonic -> E (64)");
 }
 
 void testSlide (double sr)
@@ -250,6 +246,196 @@ void testVocalKickSnare (double sr, bool strayExample)
            + juce::String (kickAsSnare) + "  got " + got);
 }
 
+// Chords played as string-like tones, each held ~1 s. Every chord must come
+// out once, with exactly its pitch classes.
+struct ChordCase { const char* name; std::vector<int> notes; };
+
+const std::vector<ChordCase>& chordCases()
+{
+    static const std::vector<ChordCase> c {
+        { "C",     { 60, 64, 67 } },
+        { "Am",    { 45, 52, 57, 60, 64 } },
+        { "F",     { 53, 57, 60, 65 } },
+        { "G7",    { 43, 47, 50, 53 } },
+        { "Dm7",   { 50, 57, 60, 65 } },
+        { "E",     { 40, 47, 52, 56, 59, 64 } },
+        { "Cmaj7", { 48, 55, 59, 64 } },
+        { "Bb",    { 46, 53, 58, 62 } },
+        { "F#m",   { 54, 57, 61, 66 } },
+        { "Dsus4", { 50, 55, 57, 62 } },
+    };
+    return c;
+}
+
+std::vector<float> makeChords (double sr, int seed, float gain)
+{
+    juce::Random rng (seed);
+    const double len = 1.1;
+    std::vector<float> audio ((size_t) (sr * (len * (double) chordCases().size() + 0.6)), 0.0f);
+    for (size_t i = 0; i < chordCases().size(); ++i)
+        for (auto n : chordCases()[i].notes)
+            addTone (audio, sr, 0.1 + len * (double) i + 0.004 * rng.nextDouble(), len - 0.15, n,
+                     gain * (0.8f + 0.4f * rng.nextFloat()), rng);
+    addNoiseFloor (audio, 0.001f, rng);
+    return audio;
+}
+
+void testChords (double sr, int seed, float gain)
+{
+    std::cout << "Chords @ " << sr << " Hz (take " << seed << ", level " << gain << ")\n";
+    ChordEngine engine;
+    engine.prepare (sr);
+    ChordSettings s;
+    auto ev = run (engine, makeChords (sr, seed, gain), sr, s);
+
+    // Group note-ons that start together.
+    std::vector<std::pair<double, std::set<int>>> groups;
+    for (auto& e : ev)
+        if (e.on)
+        {
+            if (groups.empty() || e.time - groups.back().first > 0.01)
+                groups.push_back ({ e.time, {} });
+            groups.back().second.insert (e.note % 12);
+            if (std::getenv ("V2M_DEBUG")) std::cout << "    " << juce::String (e.time, 3) << " on " << e.note << "\n";
+        }
+
+    juce::String got;
+    int correct = 0;
+    for (size_t i = 0; i < groups.size(); ++i)
+    {
+        juce::String g;
+        for (auto pc : groups[i].second) g << chords::pitchClassName (pc) << ".";
+        got << g << " ";
+        if (i < chordCases().size())
+        {
+            std::set<int> want;
+            for (auto n : chordCases()[i].notes) want.insert (n % 12);
+            correct += groups[i].second == want ? 1 : 0;
+        }
+    }
+    const int total = (int) chordCases().size();
+    check ((int) groups.size() == total && correct == total,
+           "chords " + juce::String (correct) + "/" + juce::String (total) + " (" + juce::String ((int) groups.size()) + " triggered) got: " + got);
+
+    double latency = groups.empty() ? -1.0 : groups.front().first - 0.1;
+    check (latency > 0 && latency < 0.25, "first chord latency " + juce::String (latency * 1000.0, 0) + " ms");
+
+    int offs = 0, ons = 0;
+    for (auto& e : ev) (e.on ? ons : offs)++;
+    check (ons == offs, "every chord note-on has a note-off");
+}
+
+// Debug helper (V2M_CHORDDEBUG=1): what the detector hears in each chord,
+// sampled every 100 ms.
+void debugChordFrames (double sr)
+{
+    ChordEngine engine;
+    engine.prepare (sr);
+    ChordSettings s;
+    const auto audio = makeChords (sr, 21, 0.12f);
+    juce::MidiBuffer buf;
+    const int block = (int) (sr * 0.1);
+    for (int start = 0; start + block <= (int) audio.size(); start += block)
+    {
+        buf.clear();
+        engine.process (audio.data() + start, block, buf, s);
+        const double t = (start + block) / sr;
+        const int idx = (int) ((t - 0.1) / 1.1);
+        juce::String line;
+        line << juce::String (t, 1) << "s [" << (idx < (int) chordCases().size() ? chordCases()[(size_t) idx].name : "-") << "] heard:";
+        for (int k = 0; k < engine.lastDetection.numNotes; ++k)
+            line << " " << engine.lastDetection.notes[(size_t) k] << "(" << juce::String (engine.lastDetection.weight[(size_t) k], 2) << ")";
+        line << "  -> " << chords::name (engine.lastFrameChord);
+        std::cout << "    " << line << "\n";
+    }
+}
+
+void testChordSingleNote()
+{
+    std::cout << "Chord mode: a single sung note is not a chord\n";
+    const double sr = 48000.0;
+    juce::Random rng (4);
+    std::vector<float> audio ((size_t) (sr * 2.0), 0.0f);
+    addVoice (audio, sr, 0.1, 1.5, 57.0f, 0.3f, rng);
+    addNoiseFloor (audio, 0.001f, rng);
+    ChordEngine engine;
+    engine.prepare (sr);
+    auto ev = run (engine, audio, sr, ChordSettings {});
+    int ons = 0;
+    for (auto& e : ev) ons += e.on ? 1 : 0;
+    check (ons == 0, "no chord from one voice, got " + juce::String (ons) + " notes");
+}
+
+// The take: keeping notes, quantize (applied on export, not stored), selection.
+void testTake()
+{
+    std::cout << "Take: history, quantize, selection, export\n";
+    Take take;
+    auto on  = [&] (double b, int n, NoteKind k = NoteKind::Melody, int ch = 1) { take.apply ({ b, TakeEvent::NoteOn, (int) k, ch, n, 100 }); };
+    auto off = [&] (double b, int n, int ch = 1) { take.apply ({ b, TakeEvent::NoteOff, 0, ch, n, 0 }); };
+
+    on (0.1, 60); off (0.9, 60);
+    on (1.05, 62); off (1.4, 62);
+    on (2.0, 64);                       // still held
+    check (take.count (NoteKind::Melody, false) == 3 && take.notes()[2].isHeld(), "notes kept, last one held");
+
+    auto times = [] (const juce::MidiMessageSequence& s)
+    {
+        juce::String out;
+        for (auto* e : s)
+            if (e->message.isNoteOnOrOff())
+                out << (e->message.isNoteOn() ? "+" : "-") << e->message.getNoteNumber() << "@" << juce::String (e->message.getTimeStamp(), 2) << " ";
+        return out.trim();
+    };
+
+    Quantize q;
+    auto raw = take.toSequence (NoteKind::Melody, false, q, 3.0);
+    check (times (raw) == "+60@0.10 -60@0.90 +62@1.05 -62@1.40 +64@2.00 -64@3.00", "unquantized: " + times (raw));
+
+    q.on = true; q.grid = 0.25;
+    auto snapped = take.toSequence (NoteKind::Melody, false, q, 3.0);
+    check (times (snapped) == "+60@0.00 -60@1.00 +62@1.00 -62@1.50 +64@2.00 -64@3.00", "quantized 1/16: " + times (snapped));
+    check (take.notes()[0].start == 0.1, "quantize doesn't change the stored notes");
+
+    take.notes()[1].selected = true;
+    auto sel = take.toSequence (NoteKind::Melody, true, q, 3.0);
+    check (times (sel) == "+62@1.00 -62@1.50", "selected only: " + times (sel));
+
+    // Drum hits keep their length when quantized; the export starts at the bar line.
+    on (6.07, 36, NoteKind::Beat, 10); off (6.17, 36, 10);
+    auto drums = take.toSequence (NoteKind::Beat, false, q, 7.0);
+    check (times (drums) == "+36@2.00 -36@2.10", "drum hit snapped, length kept, from bar 2: " + times (drums));
+
+    // Two notes of the same pitch snapped onto the same spot become one.
+    on (8.01, 67); off (8.03, 67); on (8.05, 67); off (8.3, 67);
+    auto dup = take.toSequence (NoteKind::Melody, false, q, 9.0);
+    int count67 = 0;
+    for (auto* e : dup) count67 += e->message.isNoteOn() && e->message.getNoteNumber() == 67 ? 1 : 0;
+    check (count67 == 1, "duplicate after quantize removed, got " + juce::String (count67));
+
+    // Delete the selection (the held note stays).
+    take.selectAll (NoteKind::Melody, true);
+    take.deleteSelected (NoteKind::Melody);
+    bool heldLeft = false;
+    for (auto& n : take.notes()) heldLeft |= n.kind == NoteKind::Melody && n.isHeld();
+    check (take.count (NoteKind::Melody, false) == 1 && heldLeft,
+           "delete selected keeps the held note, left: " + juce::String (take.count (NoteKind::Melody, false)));
+    check (take.count (NoteKind::Beat, false) == 1, "other kinds untouched");
+
+    // Written file: beats -> ticks at 960 per quarter note.
+    auto f = midifile::writeBeats (snapped, 100.0, "v2m take test");
+    juce::MidiFile mf;
+    juce::FileInputStream in (f);
+    int tick62 = -1;
+    if (in.openedOk() && mf.readFrom (in))
+        for (int t = 0; t < mf.getNumTracks(); ++t)
+            for (auto* e : *mf.getTrack (t))
+                if (e->message.isNoteOn() && e->message.getNoteNumber() == 62)
+                    tick62 = (int) e->message.getTimeStamp();
+    check (tick62 == 960, "file: note on beat 1 is at tick " + juce::String (tick62));
+    f.deleteFile();
+}
+
 void testSilence (double sr)
 {
     std::cout << "Silence / noise floor\n";
@@ -264,13 +450,19 @@ void testSilence (double sr)
         BeatEngine e; e.prepare (sr, nullptr);
         check (run (e, audio, sr, BeatSettings{}).empty(), "beat: no hits from noise floor");
     }
+    {
+        ChordEngine e; e.prepare (sr);
+        ChordSettings s;
+        s.gateDb = -60.0f; // even with the gate open, noise is not a chord
+        check (run (e, audio, sr, s).empty(), "chord: no chords from noise floor");
+    }
 }
 } // namespace
 
 int main()
 {
+    if (std::getenv ("V2M_CHORDDEBUG")) { debugChordFrames (48000.0); return 0; }
 
-    testScaleSnap();
     for (double sr : { 44100.0, 48000.0, 96000.0 })
     {
         testMelody (sr);
@@ -283,6 +475,13 @@ int main()
         testVocalKickSnare (sr, false);
         testVocalKickSnare (sr, true);
     }
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        testChords (sr, 21, 0.12f);
+        testChords (sr, 33, 0.3f);
+    }
+    testChordSingleNote();
+    testTake();
     testSilence (48000.0);
 
     std::cout << (failures == 0 ? "\nALL TESTS PASSED\n" : "\nFAILURES: ") << (failures == 0 ? "" : juce::String (failures).toStdString()) << "\n";

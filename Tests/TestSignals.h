@@ -117,6 +117,30 @@ inline void addVocalSnare (std::vector<float>& out, double sr, double start, flo
     }
 }
 
+// A plucked / struck string-like tone: 12 overtones with random phases, a
+// slightly stretched overtone series, brighter at the start and decaying.
+inline void addTone (std::vector<float>& out, double sr, double start, double dur, int midi, float gain, juce::Random& rng)
+{
+    const double f0 = 440.0 * std::pow (2.0, (midi - 69.0) / 12.0);
+    std::array<double, 12> phase {};
+    for (auto& p : phase) p = rng.nextDouble() * juce::MathConstants<double>::twoPi;
+    const int s0 = (int) (start * sr), n = (int) (dur * sr);
+    for (int i = 0; i < n && s0 + i < (int) out.size(); ++i)
+    {
+        const double t = i / sr;
+        const double env = std::min ({ 1.0, t / 0.004, (dur - t) / 0.05 }) * std::exp (-t * 1.2);
+        double v = 0.0;
+        for (int h = 1; h <= 12; ++h)
+        {
+            const double fh = f0 * h * (1.0 + 0.0004 * h * h);
+            if (fh > sr * 0.45) break;
+            v += std::sin (phase[(size_t) h - 1] + juce::MathConstants<double>::twoPi * fh * t)
+                 * std::pow ((double) h, -1.1) * std::exp (-t * 1.5 * h);
+        }
+        out[(size_t) (s0 + i)] += (float) (gain * env * v);
+    }
+}
+
 inline void addNoiseFloor (std::vector<float>& out, float gain, juce::Random& rng)
 {
     for (auto& v : out) v += gain * (rng.nextFloat() * 2 - 1);

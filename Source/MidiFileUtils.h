@@ -12,6 +12,9 @@ juce::File outputFolder();
 // Returns the written file, or an invalid File on failure.
 juce::File write (const juce::MidiMessageSequence& sequence, double bpm, const juce::String& baseName);
 
+// Same, with sequence timestamps in quarter-note beats.
+juce::File writeBeats (const juce::MidiMessageSequence& sequence, double bpm, const juce::String& baseName);
+
 int countNotes (const juce::MidiMessageSequence& sequence);
 
 } // namespace v2m::midifile

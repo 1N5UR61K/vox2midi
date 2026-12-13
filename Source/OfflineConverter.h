@@ -3,6 +3,8 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "dsp/MelodyEngine.h"
 #include "dsp/BeatEngine.h"
+#include "dsp/ChordEngine.h"
+#include "Take.h"
 
 namespace v2m
 {
@@ -10,8 +12,9 @@ namespace v2m
 struct ConversionRequest
 {
     juce::File audioFile;
-    bool beatMode = false;
+    NoteKind kind = NoteKind::Melody;   // which engine to run
     MelodySettings melody;
+    ChordSettings chord;
     BeatSettings beat;
     DrumModelData drumModel;
     double bpm = 120.0;
