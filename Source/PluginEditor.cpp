@@ -237,7 +237,7 @@ Vox2MidiEditor::Vox2MidiEditor (Vox2MidiProcessor& p)
                 prm->setValueNotifyingHost (prm->convertTo0to1 ((float) (on ? slot + 1 : 0)));
                 prm->endChangeGesture();
             }
-            setStatus (on ? "Any sound now plays " + juce::String (drumSlotName (slot)) + "; the other pads are muted"
+            setStatus (on ? "Any sound now plays " + juce::String (drumSlotName (slot)) + "; the other pads stop listening (their loop notes still play)"
                           : juce::String ("Any is off: every pad listens again"));
         };
         addChildComponent (*pad);

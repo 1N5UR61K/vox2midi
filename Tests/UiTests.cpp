@@ -244,6 +244,25 @@ int main (int argc, char** argv)
         setParam (p, v2m::ParamIDs::seqOverdub, 0.0f);
         p.eraseLoop();
 
+        // Any: only the input goes to the Any pad; what the other pads recorded keeps playing.
+        {
+            const double t0 = p.getBeatClock() * 0.5;
+            feed (p, std::vector<float> ((size_t) (sr * (loopSec - std::fmod (t0, loopSec))), 0.0f), block);
+            feed (p, pass, block);                                  // 4 kicks on the kick lane
+            setParam (p, v2m::ParamIDs::anyPad, 2.0f);              // Any -> Snare
+            std::vector<float> anyPass ((size_t) (sr * loopSec), 0.0f);
+            addVocalKick (anyPass, sr, 0.6, 0.4f, rng);             // a kick sound at a new step
+            feed (p, anyPass, block);
+            const auto bs = p.getBeatSettings();
+            const auto anyBack = feed (p, std::vector<float> ((size_t) (sr * loopSec), 0.0f), block);
+            int kicks = 0, snares = 0;
+            for (auto& n : anyBack) { kicks += n.note == bs.notes[0] ? 1 : 0; snares += n.note == bs.notes[1] ? 1 : 0; }
+            check (kicks == 4 && snares == 1, "Any: kick lane still plays " + juce::String (kicks)
+                                              + " (want 4), the new hit went to snare " + juce::String (snares) + " (want 1)");
+            setParam (p, v2m::ParamIDs::anyPad, 0.0f);
+            p.eraseLoop();
+        }
+
         // ---- Stop: nothing recorded, the clock stands still
         std::cout << "Transport\n";
         onMessageThread ([&] { p.drainTake(); p.getTake().clear(); });

@@ -24,7 +24,8 @@ DrumPad::DrumPad (int slotIndex, juce::AudioProcessorValueTreeState& apvts) : sl
     addAndMakeVisible (clearButton);
 
     anyButton.setClickingTogglesState (false);
-    anyButton.setTooltip ("Any sound plays this pad: every hit goes here and the other pads are muted.\n"
+    anyButton.setTooltip ("Any sound plays this pad: every hit goes here and the other pads stop listening.\n"
+                          "What they already recorded in the loop keeps playing.\n"
                           "For sounds that won't train, or just for fun. Click again to switch it off.");
     anyButton.onClick = [this] { if (onAny) onAny (slot, anyPad != slot); };
     addAndMakeVisible (anyButton);
@@ -93,7 +94,7 @@ void DrumPad::paint (juce::Graphics& g)
     g.setColour (training ? theme::rec : theme::dim);
     const juce::String status = training ? "Listening... make the sound"
                               : isAny ? juce::String ("any sound")
-                              : muted ? juce::String ("muted")
+                              : muted ? juce::String ("input off")
                               : examples > 0 ? juce::String (examples) + " example" + (examples == 1 ? "" : "s")
                               : slot == 3 ? juce::String ("train me")
                                           : juce::String ("built-in");

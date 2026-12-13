@@ -583,8 +583,7 @@ void Vox2MidiProcessor::runLoop (juce::MidiBuffer& midi, int numSamples, const B
             const auto length = std::max<juce::int64> (1, (juce::int64) (s.noteLengthMs * 0.001 * currentSampleRate));
             loop.forEachPlayback (blockStartBeat, blockEnd, refresh, q.on ? q.grid : 0.0, [&] (double t, int lane, int velocity)
             {
-                if (lane < 0 || lane >= kNumDrumSlots) return;
-                if (s.anySlot >= 0 && lane != s.anySlot) return;   // "Any": the other pads are muted
+                if (lane < 0 || lane >= kNumDrumSlots) return;   // "Any" only redirects input: every lane still plays
                 const int note = s.notes[(size_t) lane];
                 const int pos = juce::jlimit (0, numSamples - 1, (int) ((t - blockStartBeat) / beatsPerSample));
 

@@ -152,7 +152,6 @@ void BeatSequencer::paint (juce::Graphics& g)
     const double loopBeats = pattern.loopBeats();
     const int64_t passStart = (int64_t) std::floor (clock / loopBeats) * pattern.loopSteps();
     const bool refreshing = proc.apvts.getRawParameterValue (ParamIDs::seqRefresh)->load() > 0.5f;
-    const int anyPad = (int) std::lround (proc.apvts.getRawParameterValue (ParamIDs::anyPad)->load()) - 1;
 
     for (int s = 0; s < pattern.loopSteps(); ++s)
     {
@@ -166,7 +165,6 @@ void BeatSequencer::paint (juce::Graphics& g)
             const float y = grid.getY() + (float) n.lane * laneH;
             auto box = juce::Rectangle<float> (x, y + 3.0f, std::max (4.0f, stepW - 3.0f), laneH - 6.0f);
             const float vel = 0.35f + 0.65f * (float) n.velocity / 127.0f;
-            const bool muted = anyPad >= 0 && n.lane != anyPad;
 
             if (notePage != page)
             {
@@ -176,7 +174,7 @@ void BeatSequencer::paint (juce::Graphics& g)
                 continue;
             }
             const bool current = n.absStep >= passStart;
-            const float alpha = vel * (current ? 1.0f : refreshing ? 0.22f : 0.5f) * (muted ? 0.35f : 1.0f);
+            const float alpha = vel * (current ? 1.0f : refreshing ? 0.22f : 0.5f);
             g.setColour (accent.withAlpha (alpha));
             g.fillRoundedRectangle (box, 3.0f);
         }

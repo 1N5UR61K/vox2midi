@@ -21,7 +21,7 @@ struct BeatSettings
     int   fixedVelocity   = 100;
     int   channel         = 10;
     int   trainSlot       = -1;     // >= 0 while the user is training a slot
-    int   anySlot         = -1;     // >= 0: every hit goes to this pad (the others are muted)
+    int   anySlot         = -1;     // >= 0: every hit goes to this pad (the others stop listening)
 };
 
 // Percussive audio -> drum hits. Spectral-flux onset detection, then a short
