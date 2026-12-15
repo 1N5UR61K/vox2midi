@@ -78,6 +78,7 @@ juce::Rectangle<float> TakeView::rollArea() const
     r.removeFromTop (rulerHeight());   // bar ruler (+ chord names)
     r.removeFromLeft (isPitch() ? 40.0f : 56.0f);
     if (isPitch()) r.removeFromRight (18.0f);   // level meter
+    else           r.removeFromRight (8.0f);    // the lane scroll bar
     return r;
 }
 
@@ -143,7 +144,7 @@ float TakeView::pitchToY (float pitch) const
 
 float TakeView::laneRowHeight() const
 {
-    return rollArea().getHeight() / (float) std::max<size_t> (1, lanes.size());
+    return rollArea().getHeight() / (float) kPadsPerSet;   // four lanes on screen
 }
 
 juce::Rectangle<float> TakeView::noteRect (const TakeNote& n, const Quantize& q) const
@@ -163,7 +164,8 @@ juce::Rectangle<float> TakeView::noteRect (const TakeNote& n, const Quantize& q)
     if (row < 0) return {};
     const auto roll = rollArea();
     const float laneH = laneRowHeight();
-    return { x1, roll.getY() + (float) row * laneH + 2.0f, std::max (5.0f, x2 - x1), std::max (2.0f, laneH - 4.0f) };
+    const juce::Rectangle<float> r { x1, roll.getY() + ((float) row - laneScroll) * laneH + 2.0f, std::max (5.0f, x2 - x1), std::max (2.0f, laneH - 4.0f) };
+    return r.getIntersection (roll.withX (r.getX()).withWidth (r.getWidth()));   // lanes scrolled out of view: empty
 }
 
 void TakeView::visibleBars (double& from, double& to) const
@@ -220,22 +222,28 @@ void TakeView::update (float pitch, float levelDb, float gateDb, const juce::Str
 void TakeView::updateLanes()
 {
     if (isPitch()) return;
-    uint32_t used = 0;
-    for (auto& n : take.notes())
-        if (n.kind == kind && n.lane >= 0 && n.lane < kNumDrumSlots)
-            used |= 1u << n.lane;
-    const int set = proc.getPadSet();
-    std::vector<int> l;
-    for (int lane = 0; lane < kNumDrumSlots; ++lane)
-        if (lane / kPadsPerSet == set || (used & (1u << lane)) != 0)
-            l.push_back (lane);
-    if (l != lanes)
+    if ((int) lanes.size() != kNumDrumSlots)
     {
-        lanes = l;
+        lanes.clear();
         laneRow.fill (-1);
-        for (size_t i = 0; i < lanes.size(); ++i)
-            laneRow[(size_t) lanes[i]] = (int) i;
+        for (int lane = 0; lane < kNumDrumSlots; ++lane)
+        {
+            laneRow[(size_t) lane] = lane;
+            lanes.push_back (lane);
+        }
     }
+    const int set = proc.getPadSet();
+    if (set != shownSet)
+    {
+        shownSet = set;   // a new pad set: show its lanes
+        laneScroll = juce::jlimit (0.0f, (float) (kNumDrumSlots - kPadsPerSet), (float) (set * kPadsPerSet));
+    }
+}
+
+void TakeView::scrollLanes (float by)
+{
+    laneScroll = juce::jlimit (0.0f, (float) (kNumDrumSlots - kPadsPerSet), laneScroll + by);
+    repaint();
 }
 
 // The piano roll only moves up or down on its own to keep the note being
@@ -349,13 +357,14 @@ void TakeView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheel
     }
 
     const bool horizontal = std::abs (w.deltaX) > std::abs (w.deltaY);
-    if (isPitch() && ! e.mods.isShiftDown() && ! horizontal)
+    if (! e.mods.isShiftDown() && ! horizontal)
     {
-        scrollPitch (w.deltaY * 24.0f);   // the wheel: up/down through the notes
+        if (isPitch()) scrollPitch (w.deltaY * 24.0f);   // the wheel: up/down through the notes
+        else           scrollLanes (-w.deltaY * 6.0f);   // or the drum lanes (about one per notch)
         return;
     }
 
-    // Shift + wheel (drum lanes: the wheel alone): back and forth in time.
+    // Shift + wheel: back and forth in time.
     const double d = horizontal ? -w.deltaX : w.deltaY;
     scrollTo (viewStart() - d * span * (barLock > 0 ? 1.0 : 0.6));
 }
@@ -1019,10 +1028,13 @@ void TakeView::paint (juce::Graphics& g)
     else
     {
         const float laneH = laneRowHeight();
+        juce::Graphics::ScopedSaveState s (g);
+        g.reduceClipRegion (roll.withLeft (roll.getX() - 56.0f).toNearestInt());
         for (size_t row = 0; row < lanes.size(); ++row)
         {
             const int lane = lanes[row];
-            const float y = roll.getY() + (float) row * laneH;
+            const float y = roll.getY() + ((float) row - laneScroll) * laneH;
+            if (y + laneH < roll.getY() || y > roll.getBottom()) continue;
             g.setColour (row % 2 == 0 ? theme::panelHi : theme::panelHi.darker (0.12f));
             g.fillRect (roll.getX(), y + 1.0f, roll.getWidth(), laneH - 2.0f);
             g.setColour (lane / kPadsPerSet == proc.getPadSet() ? theme::dim : theme::dim.withAlpha (0.6f));
@@ -1030,6 +1042,16 @@ void TakeView::paint (juce::Graphics& g)
             g.drawText (proc.getPadName (lane).toUpperCase(),
                         juce::Rectangle<float> (roll.getX() - 56.0f, y, 52.0f, laneH), juce::Justification::centredLeft, true);
         }
+    }
+    if (! isPitch())
+    {
+        // The lane scroll bar: where the four lanes on screen are among the 8.
+        const auto track = juce::Rectangle<float> (roll.getRight() + 3.0f, roll.getY(), 4.0f, roll.getHeight());
+        g.setColour (theme::panelHi);
+        g.fillRoundedRectangle (track, 2.0f);
+        g.setColour (theme::line.brighter (0.35f));
+        g.fillRoundedRectangle (track.withHeight (track.getHeight() * (float) kPadsPerSet / (float) kNumDrumSlots)
+                                     .withY (track.getY() + track.getHeight() * laneScroll / (float) kNumDrumSlots), 2.0f);
     }
 
     // ---- Grid: quantize lines, beats, bars

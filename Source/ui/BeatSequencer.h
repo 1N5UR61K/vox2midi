@@ -13,6 +13,8 @@ class Vox2MidiProcessor;
 // LoopSequencer for Overdub and Refresh). Two bars are shown at a time; with
 // 4 bars, the "1-2" / "3-4" buttons pick the page and the other page's notes
 // show as faint ghosts. Notes from this pass are bright, older ones dimmer.
+// One lane per pad (8). Four lanes fit at a time: the mouse wheel scrolls
+// through all 8, and switching the pad set scrolls to that set's lanes.
 class BeatSequencer : public juce::Component
 {
 public:
@@ -26,6 +28,7 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
 private:
     juce::Rectangle<float> gridArea() const;
@@ -37,6 +40,8 @@ private:
     double clock = 0.0;
     bool running = true;
     int page = 0;
+    float laneScroll = 0.0f;   // the top lane on screen (can be between two lanes)
+    int shownSet = -1;
     juce::Colour accent { 0xffff8a3d };
 
     juce::TextButton bars2 { "2 bars" }, bars4 { "4 bars" }, page1 { "1-2" }, page2 { "3-4" };

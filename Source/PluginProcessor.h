@@ -94,7 +94,7 @@ public:
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
 
-    // ---- Used by the editor and the offline converter ------------------------
+    // ---- Used by the editor ------------------------
     juce::AudioProcessorValueTreeState apvts;
 
     Mode getMode() const;
@@ -113,7 +113,7 @@ public:
 
     std::atomic<int> trainSlot { -1 };
 
-    // Pads: names (click to rename) and which set of 4 is shown. Kept in the state.
+    // Pads: names (click to rename) and which set of 4 is shown (2 sets, 8 pads). Kept in the state.
     juce::String getPadName (int slot) const;
     void setPadName (int slot, const juce::String&);
     int getPadSet() const;
@@ -125,13 +125,6 @@ public:
     std::atomic<bool> chordListen { false };
     ChordTimbreData copyChordTimbre();
     void clearChordTimbre();
-
-    // ---- Audio file preview (the file browser and the waveform) --------------
-    void startPreview (std::shared_ptr<const juce::AudioBuffer<float>>, double fileRate,
-                       juce::int64 from, juce::int64 to, float gain);
-    void stopPreview();
-    bool isPreviewing() const { return previewOn.load(); }
-    double getPreviewPosition() const { return previewPos.load(); }   // in file samples
 
     // ---- Tempo ---------------------------------------------------------------
     double getBpm() const { return effectiveBpm.load(); }   // the tempo in use (host's when synced)
@@ -186,7 +179,6 @@ private:
     void pushTakeEvents (const juce::MidiBuffer&, Mode, const BeatSettings&, double blockStartBeat, double beatsPerSample);
     void pushTakeEvent (const TakeEvent&);
     void recordHits (const BeatSettings&, double chunkStartBeat, double beatsPerSample);
-    void renderPreview (juce::AudioBuffer<float>&);
     void runLoop (juce::MidiBuffer&, int numSamples, const BeatSettings&, double blockStartBeat, double beatsPerSample);
     void flushLoopNotes (juce::MidiBuffer&, int numSamples, bool all);
     void checkTakeLimit();
@@ -227,15 +219,6 @@ private:
     double loopBlockStart = 0.0, loopBeatsPerSample = 0.0;
     juce::SpinLock patternLock;
     SeqPattern patternCopy;
-
-    // Preview
-    juce::SpinLock previewLock;
-    std::shared_ptr<const juce::AudioBuffer<float>> previewBuf;
-    double previewRate = 44100.0;
-    juce::int64 previewFrom = 0, previewTo = 0;
-    float previewGain = 1.0f;
-    std::atomic<bool> previewOn { false };
-    std::atomic<double> previewPos { 0.0 };
 
     std::unique_ptr<juce::MidiOutput> virtualOut;
     std::unique_ptr<WinVirtualMidiPort> winVirtualOut;

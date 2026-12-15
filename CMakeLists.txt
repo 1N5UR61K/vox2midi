@@ -48,14 +48,12 @@ target_sources(Vox2Midi PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
     Source/MidiFileUtils.cpp
-    Source/OfflineConverter.cpp
     Source/WinVirtualMidi.cpp
     Source/Take.cpp
     Source/ui/TakeView.cpp
     Source/ui/TempoBar.cpp
     Source/ui/DrumPad.cpp
-    Source/ui/BeatSequencer.cpp
-    Source/ui/AudioClip.cpp)
+    Source/ui/BeatSequencer.cpp)
 
 target_include_directories(Vox2Midi PRIVATE Source)
 
@@ -120,7 +118,6 @@ if(VOX2MIDI_BUILD_TESTS)
     juce_add_console_app(Vox2MidiHostTests PRODUCT_NAME "Vox2MidiHostTests")
     target_sources(Vox2MidiHostTests PRIVATE
         Tests/HostTests.cpp
-        Source/OfflineConverter.cpp
         Source/MidiFileUtils.cpp
         Source/Take.cpp)
     target_include_directories(Vox2MidiHostTests PRIVATE Source Tests)

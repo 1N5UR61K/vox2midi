@@ -9,8 +9,9 @@
 namespace v2m
 {
 
-constexpr int kNumDrumSlots   = 16;  // 4 sets of 4 pads
+constexpr int kNumDrumSlots   = 8;   // 2 sets of 4 pads
 constexpr int kPadsPerSet     = 4;
+constexpr int kNumPadSets     = kNumDrumSlots / kPadsPerSet;
 constexpr uint32_t kAllPads   = (1u << kNumDrumSlots) - 1;
 // 8 band ratios + centroid + flatness + zero-crossing rate
 // + low-end share of the attack and of the body + decay
@@ -22,9 +23,7 @@ using DrumFeature = std::array<float, kFeatureDim>;
 inline const char* drumSlotName (int slot)
 {
     static const char* names[] { "Kick", "Snare", "Hi-Hat", "Perc",
-                                 "Clap", "Snare 2", "Hi-Hat 2", "Perc 2",
-                                 "User", "User", "User", "User",
-                                 "User", "User", "User", "User" };
+                                 "Clap", "Snare 2", "Hi-Hat 2", "Perc 2" };
     return names[juce::jlimit (0, kNumDrumSlots - 1, slot)];
 }
 

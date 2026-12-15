@@ -7,7 +7,6 @@
 #include "ui/BeatSequencer.h"
 #include "ui/TakeView.h"
 #include "ui/TempoBar.h"
-#include "ui/AudioClip.h"
 
 namespace v2m
 {
@@ -82,8 +81,6 @@ private:
     void updateMode();
     void updateTakeTools();
     void updatePadSet();
-    void loadAudio();
-    void convert();
     void saveFile (const juce::File& source);
     void clearTake();
     void undo();
@@ -147,16 +144,9 @@ private:
     Knob velocityKnob, velocityKnobChord, velocityKnobBeat;
     std::unique_ptr<ButtonAttachment> dynVelAtt, dynVelAttChord, dynVelAttBeat;
 
-    // Footer: audio file -> MIDI
-    juce::TextButton loadButton { "Load audio..." }, convertButton { "Convert" }, saveButton { "Save .mid..." };
-    juce::Label statusLabel, headAudio;
-    AudioClipView clipView;
-    MidiDragTile dragTile;
-    juce::File convertedFile;
+    // Footer: the status line
+    juce::Label statusLabel;
     std::unique_ptr<juce::FileChooser> chooser;
-    std::unique_ptr<AudioFilePreview> filePreview;
-    std::shared_ptr<std::atomic<float>> convertProgress;
-    bool converting = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Vox2MidiEditor)
 };

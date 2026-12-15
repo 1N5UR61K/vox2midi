@@ -54,9 +54,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout Vox2MidiProcessor::createLay
     layout.add (std::make_unique<APF> (juce::ParameterID { ParamIDs::bLength, 1 }, "Note Length", msRange (10.0f, 1000.0f, 100.0f), 80.0f, msAttr));
     layout.add (std::make_unique<API> (juce::ParameterID { ParamIDs::bChannel, 1 }, "Beat MIDI Channel", 1, 16, 10));
 
-    // GM drum notes: kick, snare, closed hat, side stick / clap, electric snare,
-    // open hat, low tom; then toms and cymbals for the user pads.
-    const int defaults[kNumDrumSlots] { 36, 38, 42, 37,  39, 40, 46, 45,  48, 50, 47, 41,  49, 51, 54, 56 };
+    // GM drum notes: kick, snare, closed hat, side stick, clap, electric snare,
+    // open hat, low floor tom.
+    const int defaults[kNumDrumSlots] { 36, 38, 42, 37,  39, 40, 46, 45 };
     for (int i = 0; i < kNumDrumSlots; ++i)
     {
         const auto name = "Pad " + juce::String (i + 1) + " (" + drumSlotName (i) + ")";
@@ -282,57 +282,6 @@ double Vox2MidiProcessor::getResumeBeat() const
     if (! isRunning() && ! isHostControlled())
         return std::ceil (c / 16.0 - 1.0e-9) * 16.0;   // Play starts at the next 4-bar line
     return std::ceil (c / 4.0 - 1.0e-9) * 4.0;
-}
-
-// ---------------------------------------------------------------------------
-// Preview
-// ---------------------------------------------------------------------------
-void Vox2MidiProcessor::startPreview (std::shared_ptr<const juce::AudioBuffer<float>> buf, double fileRate,
-                                      juce::int64 from, juce::int64 to, float gain)
-{
-    const juce::SpinLock::ScopedLockType sl (previewLock);
-    previewBuf = std::move (buf);
-    previewRate = fileRate > 0.0 ? fileRate : 44100.0;
-    const juce::int64 len = previewBuf != nullptr ? previewBuf->getNumSamples() : 0;
-    previewFrom = juce::jlimit<juce::int64> (0, len, from);
-    previewTo = juce::jlimit<juce::int64> (previewFrom, len, to <= 0 ? len : to);
-    previewGain = gain;
-    previewPos.store ((double) previewFrom);
-    previewOn.store (previewBuf != nullptr && previewTo > previewFrom);
-}
-
-void Vox2MidiProcessor::stopPreview()
-{
-    const juce::SpinLock::ScopedLockType sl (previewLock);
-    previewOn.store (false);
-    previewBuf.reset();
-}
-
-void Vox2MidiProcessor::renderPreview (juce::AudioBuffer<float>& buffer)
-{
-    if (! previewOn.load() || buffer.getNumChannels() == 0)
-        return;
-    const juce::SpinLock::ScopedTryLockType sl (previewLock);
-    if (! sl.isLocked() || previewBuf == nullptr)
-        return;
-
-    const auto& src = *previewBuf;
-    const double step = previewRate / currentSampleRate;
-    double pos = previewPos.load();
-    const int outCh = buffer.getNumChannels(), srcCh = src.getNumChannels();
-    for (int i = 0; i < buffer.getNumSamples(); ++i)
-    {
-        const auto p = (juce::int64) pos;
-        if (p + 1 >= previewTo) { previewOn.store (false); break; }
-        const float frac = (float) (pos - (double) p);
-        for (int ch = 0; ch < outCh; ++ch)
-        {
-            const float* s = src.getReadPointer (std::min (ch, srcCh - 1));
-            buffer.addSample (ch, i, previewGain * (s[p] + frac * (s[p + 1] - s[p])));
-        }
-        pos += step;
-    }
-    previewPos.store (pos);
 }
 
 // ---------------------------------------------------------------------------
@@ -587,7 +536,6 @@ void Vox2MidiProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         buffer.clear();
 
     renderClick (buffer, blockStartBeat, beatsPerSample);
-    renderPreview (buffer);
 
     if (virtualOut != nullptr && ! midi.isEmpty())
         virtualOut->sendBlockOfMessagesNow (midi);
@@ -853,6 +801,10 @@ void Vox2MidiProcessor::setStateInformation (const void* data, int size)
 
     if (xml->hasTagName (apvts.state.getType()))
         apvts.replaceState (juce::ValueTree::fromXml (*xml));
+
+    // The click always starts off, even if it was on when the state was saved.
+    if (auto* c = apvts.getParameter (ParamIDs::click))
+        c->setValueNotifyingHost (0.0f);
 }
 
 juce::AudioProcessorEditor* Vox2MidiProcessor::createEditor()

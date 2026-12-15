@@ -5,9 +5,8 @@
 // Usage: Vox2MidiUiTests [output folder for the pictures]
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "PluginProcessor.h"
-#include "OfflineConverter.h"
 #include "ui/TakeView.h"
-#include "ui/AudioClip.h"
+#include "ui/DrumPad.h"
 #include "TestSignals.h"
 
 using namespace testsig;
@@ -284,7 +283,11 @@ int main (int argc, char** argv)
         std::cout << "Take length\n";
         const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("v2m_takes_test");
         dir.deleteRecursively();
+       #if JUCE_WINDOWS
         _putenv_s ("V2M_TAKES_DIR", dir.getFullPathName().toRawUTF8());
+       #else
+        setenv ("V2M_TAKES_DIR", dir.getFullPathName().toRawUTF8(), 1);
+       #endif
         setParam (p, v2m::ParamIDs::takeLimit, 0.0f);
         setParam (p, v2m::ParamIDs::quantize, 1.0f);
         const int saves = p.getAutoSaveCount();
@@ -459,55 +462,25 @@ int main (int argc, char** argv)
             }
         }
 
-        // ---- Preview: a loaded file is heard through the output
-        std::cout << "Audio preview and import\n";
+        // ---- Pads: 8 in 2 sets, and the click always starts off
+        std::cout << "Pads and click\n";
         {
-            setParam (p, v2m::ParamIDs::passThrough, 0.0f);
-            auto tone = std::make_shared<juce::AudioBuffer<float>> (1, 44100);
-            for (int i = 0; i < 44100; ++i) tone->setSample (0, i, 0.5f * std::sin (2.0 * juce::MathConstants<double>::pi * 440.0 * i / 44100.0));
-            p.startPreview (tone, 44100.0, 0, 44100, 1.0f);
-            juce::AudioBuffer<float> buf (2, block);
-            juce::MidiBuffer midi;
-            float peak = 0.0f;
-            for (int b = 0; b < 20; ++b) { buf.clear(); p.processBlock (buf, midi); peak = std::max (peak, buf.getMagnitude (0, 0, block)); }
-            p.stopPreview();
-            buf.clear();
-            p.processBlock (buf, midi);
-            check (peak > 0.4f && buf.getMagnitude (0, 0, block) < 1.0e-4f, "preview plays (" + juce::String (peak, 2) + ") and stops");
-            setParam (p, v2m::ParamIDs::passThrough, 1.0f);
-
-            // Converting from memory: trimmed and with gain, notes in beats from 0.
-            const auto melody = makeMelody (44100.0, 0.3f);
-            auto audio = std::make_shared<juce::AudioBuffer<float>> (1, (int) melody.size());
-            audio->copyFrom (0, 0, melody.data(), (int) melody.size(), 0.5f);   // quieter: the gain brings it back
-            v2m::ConversionRequest req;
-            req.audio = audio;
-            req.audioRate = 44100.0;
-            req.from = (juce::int64) (44100 * (0.1 + 0.35 * 4 - 0.05));   // from the 5th note
-            req.gain = 2.0f;
-            req.kind = v2m::NoteKind::Melody;
-            req.bpm = 120.0;
-            const auto r = v2m::convertAudioFile (req);
-            bool startsAt0 = ! r.notes.empty() && r.notes.front().start < 0.2;
-            check (r.ok && (int) r.notes.size() == 4 && startsAt0 && r.numNotes == 4,
-                   "converted the last 4 notes from memory: " + juce::String ((int) r.notes.size()) + " notes, first at beat "
-                   + (r.notes.empty() ? juce::String ("-") : juce::String (r.notes.front().start, 2)) + " - " + r.message);
-            r.midiFile.deleteFile();
-
-            // A picture of the loaded waveform (tempo and key are worked out in the background)
-            v2m::AudioClipView* clip = nullptr;
+            int padsFound = 0;
             onMessageThread ([&]
             {
                 std::function<void (juce::Component&)> find = [&] (juce::Component& c)
                 {
-                    for (auto* ch : c.getChildren()) { if (auto* cv = dynamic_cast<v2m::AudioClipView*> (ch)) clip = cv; find (*ch); }
+                    for (auto* ch : c.getChildren()) { if (dynamic_cast<v2m::DrumPad*> (ch) != nullptr) ++padsFound; find (*ch); }
                 };
                 find (*ed);
-                if (clip != nullptr) clip->setAudio (juce::File ("C:/melody take.wav"), audio, 44100.0);
             });
-            juce::Thread::sleep (1500);
-            if (clip != nullptr)
-                onMessageThread ([&] { clip->tick(); snapshot (*clip, outDir.getChildFile ("v2m_ui_clip.png")); });
+            check (v2m::kNumDrumSlots == 8 && v2m::kNumPadSets == 2 && padsFound == 8, "8 pads in 2 sets (" + juce::String (padsFound) + " pads)");
+
+            setParam (p, v2m::ParamIDs::click, 1.0f);
+            juce::MemoryBlock state;
+            p.getStateInformation (state);
+            p.setStateInformation (state.getData(), (int) state.getSize());
+            check (p.apvts.getRawParameterValue (v2m::ParamIDs::click)->load() < 0.5f, "click is off after loading a state saved with it on");
         }
 
         // A picture of the beat page with a loop in it (4 bars)
@@ -525,6 +498,10 @@ int main (int argc, char** argv)
             play (p, groove, block);
         }
         shot ("v2m_ui_beat.png");
+        onMessageThread ([&] { p.setPadSet (1); ed->resized(); });
+        juce::Thread::sleep (300);
+        shot ("v2m_ui_beat_pads5-8.png");
+        onMessageThread ([&] { p.setPadSet (0); });
 
         juce::MessageManager::getInstance()->stopDispatchLoop();
     });

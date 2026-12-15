@@ -11,9 +11,9 @@ class Vox2MidiProcessor;
 
 // The take as a scrolling timeline: a piano roll (melody, chords) or drum
 // lanes (beat). It follows the live notes, but nothing is thrown away.
-//   - Wheel: up/down through the notes (piano roll), Shift + wheel: back and
-//     forth in time (drum lanes: the wheel alone too), Ctrl + wheel: zoom
-//     around the mouse.
+//   - Wheel: up/down through the notes (piano roll) or the 8 drum lanes (4 fit
+//     at a time; switching the pad set scrolls to its lanes), Shift + wheel:
+//     back and forth in time, Ctrl + wheel: zoom around the mouse.
 //   - Click a note to select it, Ctrl + click adds/removes, drag on empty space
 //     to select a box (in the bar ruler: a stretch of time).
 //   - Drag notes to move them, drag their ends to resize (on the grid when
@@ -94,6 +94,7 @@ private:
     void setFollow (bool);
     void scrollTo (double newStart);
     void scrollPitch (float rows);
+    void scrollLanes (float lanes);
     void updateScrollBar();
     void updatePitchRange();
     void updateLanes();
@@ -125,9 +126,11 @@ private:
     bool running = true;
     int lastVersion = -1;
 
-    // Drum lanes on screen: the pad set shown plus any pad with notes.
+    // Drum lanes: one per pad, four on screen at a time.
     std::vector<int> lanes;
     std::array<int, 16> laneRow {};
+    float laneScroll = 0.0f;   // the top lane on screen (can be between two lanes)
+    int shownSet = -1;
 
     // Velocity / bend lane
     bool laneShowsBend = false;

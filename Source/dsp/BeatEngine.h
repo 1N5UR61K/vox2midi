@@ -16,7 +16,7 @@ struct BeatSettings
     float sensitivity     = 0.5f;   // 0..1, higher = more hits
     float retriggerMs     = 60.0f;  // minimum gap between hits
     float noteLengthMs    = 80.0f;
-    std::array<int, kNumDrumSlots> notes { 36, 38, 42, 37, 39, 40, 46, 45, 48, 50, 47, 41, 49, 51, 54, 56 }; // GM drums
+    std::array<int, kNumDrumSlots> notes { 36, 38, 42, 37, 39, 40, 46, 45 }; // GM drums
     bool  dynamicVelocity = true;
     int   fixedVelocity   = 100;
     int   channel         = 10;

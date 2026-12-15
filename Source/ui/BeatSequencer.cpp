@@ -9,6 +9,8 @@ namespace
 {
 constexpr int kShownSteps = 2 * SeqPattern::kBeatsPerBar * SeqPattern::kStepsPerBeat;   // 2 bars on screen
 constexpr double kShownBeats = 2.0 * SeqPattern::kBeatsPerBar;
+constexpr int kVisibleLanes = kPadsPerSet;
+constexpr float kMaxLaneScroll = (float) (kNumDrumSlots - kVisibleLanes);
 }
 
 BeatSequencer::BeatSequencer (Vox2MidiProcessor& p) : proc (p)
@@ -89,6 +91,12 @@ void BeatSequencer::updateButtons()
 
 void BeatSequencer::refresh()
 {
+    const int set = proc.getPadSet();
+    if (set != shownSet)
+    {
+        shownSet = set;   // a new pad set: show its lanes
+        laneScroll = juce::jlimit (0.0f, kMaxLaneScroll, (float) (set * kPadsPerSet));
+    }
     proc.copyPattern (pattern);
     clock = proc.getBeatClock();
     running = proc.isRunning();
@@ -101,7 +109,16 @@ juce::Rectangle<float> BeatSequencer::gridArea() const
     auto r = getLocalBounds().toFloat().reduced (12.0f, 8.0f);
     r.removeFromTop (30.0f);
     r.removeFromLeft (52.0f);
+    r.removeFromRight (8.0f);   // the lane scroll bar
     return r;
+}
+
+void BeatSequencer::mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w)
+{
+    // Up / down through the 8 lanes (about one lane per notch).
+    const float d = std::abs (w.deltaY) >= std::abs (w.deltaX) ? w.deltaY : 0.0f;
+    laneScroll = juce::jlimit (0.0f, kMaxLaneScroll, laneScroll - d * 6.0f);
+    repaint();
 }
 
 void BeatSequencer::paint (juce::Graphics& g)
@@ -117,32 +134,21 @@ void BeatSequencer::paint (juce::Graphics& g)
 
     const auto grid = gridArea();
 
-    // The lanes: the pads of the set on screen, plus any other pad with notes in the loop.
-    std::array<int, kNumDrumSlots> row {};
-    row.fill (-1);
-    std::vector<int> lanesShown;
-    {
-        uint32_t used = 0;
-        for (int s = 0; s < pattern.loopSteps(); ++s)
-            for (int i = 0; i < pattern.steps[(size_t) s].count; ++i)
-                used |= 1u << pattern.steps[(size_t) s].notes[(size_t) i].lane;
-        const int set = proc.getPadSet();
-        for (int lane = 0; lane < kNumDrumSlots; ++lane)
-            if (lane / kPadsPerSet == set || (used & (1u << lane)) != 0)
-            {
-                row[(size_t) lane] = (int) lanesShown.size();
-                lanesShown.push_back (lane);
-            }
-    }
-    const int lanes = (int) lanesShown.size();
-    const float laneH = grid.getHeight() / (float) lanes;
+    // The lanes: one per pad, four on screen at a time (scrolled with the wheel).
+    const float laneH = grid.getHeight() / (float) kVisibleLanes;
     const float stepW = grid.getWidth() / (float) kShownSteps;
+    auto laneY = [&] (int lane) { return grid.getY() + ((float) lane - laneScroll) * laneH; };
+
+    const auto laneClip = grid.withLeft (grid.getX() - 52.0f).toNearestInt();
 
     // Lanes and step cells
-    for (int r = 0; r < lanes; ++r)
     {
-        const int lane = lanesShown[(size_t) r];
-        const float y = grid.getY() + (float) r * laneH;
+    juce::Graphics::ScopedSaveState clipLanes (g);
+    g.reduceClipRegion (laneClip);
+    for (int lane = 0; lane < kNumDrumSlots; ++lane)
+    {
+        const float y = laneY (lane);
+        if (y + laneH < grid.getY() || y > grid.getBottom()) continue;
         g.setColour (lane / kPadsPerSet == proc.getPadSet() ? theme::dim : theme::dim.withAlpha (0.6f));
         g.setFont (theme::font (std::min (11.0f, laneH * 0.8f), true));
         g.drawText (proc.getPadName (lane).toUpperCase(),
@@ -154,6 +160,7 @@ void BeatSequencer::paint (juce::Graphics& g)
             g.setColour (beatGroup ? theme::panelHi.brighter (0.12f) : theme::panelHi);
             g.fillRoundedRectangle (grid.getX() + (float) s * stepW + 1.0f, y + 1.5f, stepW - 2.0f, laneH - 3.0f, 2.5f);
         }
+    }
     }
 
     // Bar line between the two shown bars, and bar numbers
@@ -174,19 +181,22 @@ void BeatSequencer::paint (juce::Graphics& g)
     const bool refreshing = proc.isRefreshActive();
     const auto q = proc.getQuantize();
 
+    {
+    juce::Graphics::ScopedSaveState clipNotes (g);
+    g.reduceClipRegion (laneClip);
     for (int s = 0; s < pattern.loopSteps(); ++s)
     {
         const auto& step = pattern.steps[(size_t) s];
         for (int i = 0; i < step.count; ++i)
         {
             const auto& n = step.notes[(size_t) i];
-            if (row[(size_t) n.lane] < 0) continue;
+            if (n.lane < 0 || n.lane >= kNumDrumSlots) continue;
             double pos = q.snap ((double) n.pos);   // drawn where it plays
             if (pos >= loopBeats) pos -= loopBeats;
             const int notePage = pattern.bars == 4 && pos >= kShownBeats ? 1 : 0;
             const double inPage = pos - notePage * kShownBeats;
             const float x = grid.getX() + (float) (inPage / kShownBeats) * grid.getWidth();
-            const float y = grid.getY() + (float) row[(size_t) n.lane] * laneH;
+            const float y = laneY (n.lane);
             auto box = juce::Rectangle<float> (x, y + 3.0f, std::max (4.0f, stepW - 3.0f), laneH - 6.0f);
             const float vel = 0.35f + 0.65f * (float) n.velocity / 127.0f;
 
@@ -202,6 +212,18 @@ void BeatSequencer::paint (juce::Graphics& g)
             g.setColour (accent.withAlpha (alpha));
             g.fillRoundedRectangle (box, 3.0f);
         }
+    }
+    }
+
+    // The lane scroll bar: where the four lanes on screen are among the 8.
+    {
+        const auto track = juce::Rectangle<float> (grid.getRight() + 3.0f, grid.getY(), 4.0f, grid.getHeight());
+        g.setColour (theme::panelHi);
+        g.fillRoundedRectangle (track, 2.0f);
+        const float frac = (float) kVisibleLanes / (float) kNumDrumSlots;
+        g.setColour (theme::line.brighter (0.35f));
+        g.fillRoundedRectangle (track.withHeight (track.getHeight() * frac)
+                                     .withY (track.getY() + track.getHeight() * laneScroll / (float) kNumDrumSlots), 2.0f);
     }
 
     // Playhead, on the page it's playing

@@ -4,7 +4,6 @@
 //
 // Usage: Vox2MidiHostTests <path/to/Vox2Midi.vst3>
 #include <juce_audio_utils/juce_audio_utils.h>
-#include "OfflineConverter.h"
 #include "TestSignals.h"
 #include <set>
 
@@ -130,44 +129,6 @@ std::vector<int> drumNotes()
     return want;
 }
 
-void testOfflineConverter()
-{
-    std::cout << "Offline converter (WAV -> .mid)\n";
-    const double sr = 44100.0;
-
-    {
-        v2m::ConversionRequest req;
-        req.audioFile = writeWav (makeMelody (sr), sr, "v2m_test_melody.wav");
-        req.bpm = 100.0;
-        auto res = v2m::convertAudioFile (req);
-        check (res.ok, "melody conversion: " + res.message);
-        auto notes = noteOnsInMidiFile (res.midiFile);
-        check (notes == melodyNotes, "melody .mid notes: " + join (notes));
-    }
-    {
-        v2m::ConversionRequest req;
-        req.audioFile = writeWav (makeBeat (sr), sr, "v2m_test_beat.wav");
-        req.kind = v2m::NoteKind::Beat;
-        auto res = v2m::convertAudioFile (req);
-        check (res.ok, "beat conversion: " + res.message);
-        auto notes = noteOnsInMidiFile (res.midiFile);
-        check (notes == drumNotes(), "beat .mid notes: " + join (notes));
-    }
-    {
-        v2m::ConversionRequest req;
-        req.audioFile = writeWav (makeChordAudio (sr), sr, "v2m_test_chords.wav");
-        req.kind = v2m::NoteKind::Chord;
-        auto res = v2m::convertAudioFile (req);
-        check (res.ok, "chord conversion: " + res.message);
-        juce::MidiFile mf;
-        juce::FileInputStream in (res.midiFile);
-        juce::MidiMessageSequence all;
-        if (in.openedOk() && mf.readFrom (in))
-            for (int t = 0; t < mf.getNumTracks(); ++t) all.addSequence (*mf.getTrack (t), 0.0);
-        all.sort();
-        check (chordGroups (all) == wantedChordGroups(), "chord .mid: C Am F G7 (" + juce::String ((int) chordGroups (all).size()) + " chords)");
-    }
-}
 
 std::vector<int> runThroughPlugin (juce::AudioPluginInstance& p, const std::vector<float>& audio, int& channelOut)
 {
@@ -352,7 +313,6 @@ int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI gui;
 
-    testOfflineConverter();
     if (argc > 1)
         testVst3 (argv[1]);
 
